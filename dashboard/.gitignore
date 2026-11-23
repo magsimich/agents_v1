@@ -1,0 +1,4 @@
+node_modules/
+dist/
+public/status.json
+public/status.json.tmp

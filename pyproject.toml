@@ -1,0 +1,26 @@
+[project]
+name = "income-agent"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "magsimich", email = "magsimich@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "anthropic>=1.0",
+    "feedparser>=6.0",
+    "g4f>=6.0",
+    "pydantic>=2.5",
+    "pytest>=8.0",
+    "python-dotenv>=1.0",
+    "requests>=2.31",
+    "trafilatura>=1.9",
+]
+
+[project.scripts]
+income-agent = "income_agent:main"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"

@@ -1,0 +1,10 @@
+.env
+seen.db
+new_items.json
+run.log*
+__pycache__/
+.pytest_cache/
+venv/
+.venv/
+
+profile.md

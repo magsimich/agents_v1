@@ -1,0 +1,294 @@
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { AnimatePresence, motion } from 'framer-motion'
+import {
+  Activity, BarChart3, Bot, ChevronRight, LayoutGrid, ListChecks, Play, Plus, Settings as Gear, Square, Users, X,
+} from 'lucide-react'
+import { useStore } from '../store/store'
+import { computeLayout, OceanEngine, type Mood, type SceneAgent } from '../components/ocean/engine'
+import { HUE_COLOR } from '../components/ocean/sprites'
+import { groupOf } from '../lib/pipeline'
+import { ago, STATUS_LABEL } from '../lib/utils'
+import type { Agent } from '../types'
+
+const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v))
+
+/** «Агент 2 · Подходит ли мне» → заголовок «Агент 2», подпись — вторая часть. */
+const splitName = (n: string) => {
+  const [a, b] = n.split('·').map(s => s.trim())
+  return { title: a || n, role: b || '' }
+}
+
+const HUB: { to: string; icon: typeof Bot; title: string; desc: string }[] = [
+  { to: '/overview', icon: LayoutGrid, title: 'Обзор', desc: 'Метрики, график активности, лента событий' },
+  { to: '/agents', icon: Bot, title: 'Агенты', desc: 'Список, поиск, запуск и остановка, импорт' },
+  { to: '/tasks', icon: ListChecks, title: 'Задачи', desc: 'Очередь, статусы, перезапуск, создание' },
+  { to: '/activity', icon: Activity, title: 'Активность', desc: 'Таймлайн событий за всё время' },
+  { to: '/analytics', icon: BarChart3, title: 'Аналитика', desc: 'Графики по токенам, времени и ошибкам' },
+  { to: '/workspace', icon: Users, title: 'Рабочее место', desc: 'Участники, хранилище, источники' },
+  { to: '/settings', icon: Gear, title: 'Параметры', desc: 'Тема, модели, API-ключи, уведомления, безопасность' },
+]
+
+export default function Ocean() {
+  const { agents, tasks, events, live, settings, loading, startAgent, stopAgent, updateSettings } = useStore()
+  const nav = useNavigate()
+  const wrap = useRef<HTMLDivElement>(null)
+  const cvs = useRef<HTMLCanvasElement>(null)
+  const eng = useRef<OceanEngine | null>(null)
+  const [dim, setDim] = useState({ vw: 0, vh: 0 })
+  const [sel, setSel] = useState<string | null>(null)
+  const [hub, setHub] = useState(false)
+  const [stats, setStats] = useState({ inFlight: 0, total: 0 })
+
+  /* размер экрана → масштаб пикселя */
+  useLayoutEffect(() => {
+    const el = wrap.current
+    if (!el) return
+    const read = () => setDim({ vw: el.clientWidth, vh: el.clientHeight })
+    read()
+    const ro = new ResizeObserver(read)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+  const { vw, vh } = dim
+  const portrait = vw < vh * 0.85
+  const scale = portrait ? clamp(Math.round(vw / 130), 2, 4) : clamp(Math.round(Math.min(vw / 360, vh / 210)), 2, 5)
+  const W = Math.max(1, Math.ceil(vw / scale)), H = Math.max(1, Math.ceil(vh / scale))
+
+  /* движок */
+  useEffect(() => {
+    const e = new OceanEngine(cvs.current!)
+    eng.current = e
+    e.start()
+    const t = setInterval(() => setStats({ inFlight: e.stats.inFlight, total: e.stats.total }), 400)
+    return () => { clearInterval(t); e.stop(); eng.current = null }
+  }, [])
+
+  const layout = useMemo(
+    () => computeLayout(agents.map(a => ({ id: a.id, real: a.real })), W, H),
+    [agents.map(a => a.id + (a.real ?? '')).join('|'), W, H], // eslint-disable-line react-hooks/exhaustive-deps
+  )
+  useEffect(() => {
+    if (!vw) return
+    eng.current?.resize(W, H)
+    eng.current?.setLayout(layout)
+  }, [layout, W, H, vw])
+
+  /* состояние агентов → сцена */
+  const taskOf = useMemo(() => {
+    const m: Record<string, string> = {}
+    for (const t of tasks) if (t.status === 'running' && !m[t.agentId]) m[t.agentId] = t.id
+    return m
+  }, [tasks])
+  const moods = useMemo(() => {
+    const m: Record<string, Mood> = {}
+    for (const a of agents) {
+      const liveReal = !!(live?.ok && a.real)
+      m[a.id] = a.status === 'error' ? 'error'
+        : a.status === 'offline' || a.status === 'paused' ? 'sleep'
+        : a.status === 'running' && (liveReal || taskOf[a.id]) ? 'work' : 'idle'
+    }
+    return m
+  }, [agents, taskOf, live])
+  useEffect(() => {
+    const list: SceneAgent[] = agents.map(a => {
+      const t = tasks.find(x => x.id === taskOf[a.id])
+      return { id: a.id, color: HUE_COLOR[a.hue] ?? HUE_COLOR.blue, mood: moods[a.id], done: a.tasksCompleted, backlog: a.backlog ?? 0, progress: t?.progress ?? 55 }
+    })
+    eng.current?.sync(list)
+  }, [agents, tasks, taskOf, moods])
+
+  useEffect(() => { if (eng.current) eng.current.selected = sel }, [sel])
+  useEffect(() => { if (eng.current) eng.current.reduced = !settings.animations }, [settings.animations])
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => { if (e.key === 'Escape') { setSel(null); setHub(false) } }
+    window.addEventListener('keydown', k)
+    return () => window.removeEventListener('keydown', k)
+  }, [])
+
+  const working = agents.filter(a => moods[a.id] === 'work').length
+  const selAgent = agents.find(a => a.id === sel)
+
+  return (
+    <div ref={wrap} className="fixed inset-0 overflow-hidden bg-[#0a0830] select-none"
+      onClick={e => { if (e.target === e.currentTarget || (e.target as HTMLElement).tagName === 'CANVAS') setSel(null) }}>
+      <canvas ref={cvs} aria-label="Подводная сцена: агенты и потоки данных между ними" role="img"
+        style={{ width: W * scale, height: H * scale, imageRendering: 'pixelated', position: 'absolute', left: 0, top: 0 }} />
+
+      {/* подписи и области нажатия */}
+      {vw > 0 && agents.map(a => {
+        const p = layout.pos[a.id]
+        if (!p) return null
+        const { title } = splitName(a.name)
+        const mood = moods[a.id]
+        const task = tasks.find(t => t.id === taskOf[a.id])
+        const sub = mood === 'work' ? (!a.live && task?.name ? task.name : 'в работе') : mood === 'error' ? 'сбой' : mood === 'sleep' ? 'спит'
+          : (a.backlog ?? 0) > 0 ? `очередь ${a.backlog}` : 'ожидает'
+        const col = HUE_COLOR[a.hue] ?? '#fff'
+        return (
+          <div key={a.id}>
+            <button aria-label={`${a.name}: ${STATUS_LABEL[a.status]}`} onClick={() => setSel(s => (s === a.id ? null : a.id))}
+              onMouseEnter={() => { if (eng.current) eng.current.hover = a.id }} onMouseLeave={() => { if (eng.current) eng.current.hover = null }}
+              className="absolute cursor-pointer rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-white/70"
+              style={{ left: p.x * scale, top: (p.y - 27) * scale, width: 36 * scale, height: 36 * scale, transform: 'translateX(-50%)' }} />
+            <div className="pointer-events-none absolute text-center" style={{ left: p.x * scale, top: (p.y + 7) * scale, transform: 'translateX(-50%)', width: 150 }}>
+              <div className="px-font truncate text-[8px] leading-tight sm:text-[9px]" style={{ color: col, textShadow: '0 0 6px rgba(0,0,0,.9), 1px 1px 0 #0a0830' }}>{title}</div>
+              <div className="vt truncate text-[14px] leading-none text-white/80 sm:text-[15px]" style={{ textShadow: '0 0 4px rgba(0,0,0,.95), 1px 1px 0 #0a0830' }}>{sub}</div>
+            </div>
+          </div>
+        )
+      })}
+
+      {/* шапка */}
+      <div className="pointer-events-none absolute left-3 right-3 top-3 flex items-start justify-between gap-3 sm:left-5 sm:right-5 sm:top-5">
+        <div className="min-w-0">
+          <h1 className="px-font text-[13px] leading-none tracking-wider text-white sm:text-[16px]" style={{ textShadow: '0 0 12px rgb(120 200 255 / .8), 2px 2px 0 #1a1060' }}>NEXUS</h1>
+          <p className="vt mt-1.5 text-[16px] leading-none text-cyan-200/80 sm:text-[18px]">тихий океан агентов</p>
+          <div className="mt-2.5 flex flex-wrap gap-1.5">
+            <span className="px-chip"><i className={`h-1.5 w-1.5 ${live?.ok ? 'bg-emerald-300' : 'bg-amber-300'}`} />{live?.ok ? 'живые данные' : 'демо'}</span>
+            <span className="px-chip">в работе <b>{working}</b>/{agents.length}</span>
+            <span className="px-chip"><span className="sm:hidden">в пути</span><span className="hidden sm:inline">пакетов в пути</span> <b>{stats.inFlight}</b></span>
+            <span className="px-chip hidden sm:inline-flex">передано <b>{stats.total}</b></span>
+          </div>
+        </div>
+        <button onClick={() => { setSel(null); setHub(true) }} aria-label="Настройки" title="Настройки"
+          className="px-box pointer-events-auto grid h-10 w-10 shrink-0 place-items-center text-cyan-100 transition hover:text-white hover:brightness-125 sm:h-11 sm:w-11">
+          <Gear size={19} strokeWidth={2.2} />
+        </button>
+      </div>
+
+      {/* лента событий */}
+      <div className="pointer-events-none absolute bottom-3 left-3 right-3 space-y-0.5 sm:bottom-5 sm:left-5 sm:right-auto sm:w-[460px]" aria-live="polite">
+        {events.slice(0, 4).map((ev, i) => (
+          <div key={ev.id} className={`vt flex items-baseline gap-2 text-[15px] leading-tight text-cyan-50 sm:text-[16px] ${i > 1 ? 'hidden sm:flex' : ''}`}
+            style={{ opacity: 1 - i * 0.22, textShadow: '0 0 4px rgba(0,0,0,.95), 1px 1px 0 #0a0830' }}>
+            <i className={`inline-block h-1.5 w-1.5 shrink-0 ${ev.type === 'task_failed' || ev.type === 'error' ? 'bg-rose-400' : ev.type === 'task_completed' ? 'bg-emerald-300' : 'bg-cyan-300'}`} />
+            <span className="truncate">{ev.text}</span>
+            <span className="shrink-0 text-white/45">{ago(ev.ts)}</span>
+          </div>
+        ))}
+      </div>
+
+      {/* карточка агента */}
+      <AnimatePresence>
+        {selAgent && layout.pos[selAgent.id] && (
+          <AgentCard key={selAgent.id} agent={selAgent} mood={moods[selAgent.id]} taskId={taskOf[selAgent.id]}
+            anchor={{ x: layout.pos[selAgent.id].x * scale, y: layout.pos[selAgent.id].y * scale, vw, vh }}
+            onClose={() => setSel(null)}
+            onToggle={() => (selAgent.status === 'running' ? stopAgent(selAgent.id) : startAgent(selAgent.id))}
+            onStopAll={() => stopAgent(selAgent.id, true)}
+            onOpen={() => nav(`/agents/${selAgent.id}`)} />
+        )}
+      </AnimatePresence>
+
+      {/* «Настройки»: сюда спрятан весь функционал панели */}
+      <AnimatePresence>
+        {hub && (
+          <motion.div className="absolute inset-0 z-30" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+            <div className="absolute inset-0 bg-[#05031a]/55 backdrop-blur-[2px]" onClick={() => setHub(false)} />
+            <motion.aside role="dialog" aria-label="Настройки" className="px-box absolute inset-y-0 right-0 flex w-full max-w-[400px] flex-col !shadow-none"
+              style={{ borderRadius: 0 }} initial={{ x: 60, opacity: 0 }} animate={{ x: 0, opacity: 1 }} exit={{ x: 60, opacity: 0 }} transition={{ duration: 0.22 }}>
+              <div className="flex items-start justify-between p-5 pb-3">
+                <div>
+                  <h2 className="px-font text-[12px] text-white">НАСТРОЙКИ</h2>
+                  <p className="vt mt-1.5 text-[17px] leading-tight text-cyan-100/70">Весь функционал панели управления — здесь</p>
+                </div>
+                <button onClick={() => setHub(false)} aria-label="Закрыть" className="grid h-8 w-8 place-items-center text-cyan-100/80 hover:text-white"><X size={18} /></button>
+              </div>
+              <nav className="flex-1 space-y-1.5 overflow-y-auto px-4 pb-4">
+                {HUB.map(it => (
+                  <button key={it.to} onClick={() => nav(it.to)} className="group flex w-full items-center gap-3 border border-white/10 bg-white/[.04] p-3 text-left transition hover:border-cyan-300/50 hover:bg-cyan-300/10">
+                    <span className="grid h-9 w-9 shrink-0 place-items-center bg-gradient-to-br from-fuchsia-500/40 to-cyan-400/40 text-white"><it.icon size={17} /></span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-sm font-medium text-white">{it.title}</span>
+                      <span className="vt block text-[15px] leading-tight text-cyan-100/65">{it.desc}</span>
+                    </span>
+                    <ChevronRight size={16} className="text-white/40 transition group-hover:translate-x-0.5 group-hover:text-white" />
+                  </button>
+                ))}
+                <button onClick={() => nav('/agents/new')} className="flex w-full items-center justify-center gap-2 border border-dashed border-cyan-300/40 p-3 text-sm text-cyan-100 transition hover:bg-cyan-300/10">
+                  <Plus size={16} />Создать агента
+                </button>
+              </nav>
+              <div className="border-t border-white/10 p-4">
+                <label className="flex cursor-pointer items-center justify-between gap-3">
+                  <span>
+                    <span className="block text-sm text-white">Анимация океана</span>
+                    <span className="vt block text-[15px] text-cyan-100/65">выключите, чтобы сцена замерла</span>
+                  </span>
+                  <input type="checkbox" role="switch" checked={settings.animations} onChange={e => updateSettings({ animations: e.target.checked })} className="h-5 w-5 accent-cyan-300" />
+                </label>
+              </div>
+            </motion.aside>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {loading && (
+        <div className="px-font pointer-events-none absolute inset-0 grid place-items-center bg-[#0a0830] text-[10px] text-cyan-200/80 animate-pulse" style={{ animationDuration: '1.2s' }}>
+          погружение…
+        </div>
+      )}
+    </div>
+  )
+}
+
+/* ───────── карточка выбранного агента ───────── */
+function AgentCard({ agent, mood, taskId, anchor, onClose, onToggle, onStopAll, onOpen }: {
+  agent: Agent; mood: Mood; taskId?: string
+  anchor: { x: number; y: number; vw: number; vh: number }; onClose: () => void; onToggle: () => void; onStopAll: () => void; onOpen: () => void
+}) {
+  const { tasks, agents } = useStore()
+  const chain = groupOf(agents, agent.id).length
+  const task = agent.live ? undefined : tasks.find(t => t.id === taskId)
+  const { title, role } = splitName(agent.name)
+  const col = HUE_COLOR[agent.hue]
+  const mobile = anchor.vw < 640
+  const left = anchor.x < anchor.vw / 2 ? anchor.x + 46 : anchor.x - 46 - 290
+  const style = mobile ? { left: 12, right: 12, bottom: 56 }
+    : { left: clamp(left, 12, anchor.vw - 302), top: clamp(anchor.y - 110, 76, Math.max(76, anchor.vh - 330)), width: 290 }
+  return (
+    <motion.div role="dialog" aria-label={agent.name} className="px-box absolute z-20 p-4" style={style}
+      initial={{ opacity: 0, y: 8, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 6 }} transition={{ duration: 0.15 }}
+      onClick={e => e.stopPropagation()}>
+      <button onClick={onClose} aria-label="Закрыть" className="absolute right-2.5 top-2.5 text-white/50 hover:text-white"><X size={15} /></button>
+      <div className="flex items-center gap-2">
+        <i className="h-2.5 w-2.5" style={{ background: col, boxShadow: `0 0 8px ${col}` }} />
+        <h3 className="px-font text-[10px] leading-tight" style={{ color: col }}>{title}</h3>
+      </div>
+      {role && <p className="vt mt-1 text-[17px] leading-tight text-white/85">{role}</p>}
+      <p className="vt mt-0.5 text-[15px] leading-tight text-cyan-100/60">{agent.model}</p>
+
+      <div className="mt-3 border-t border-white/10 pt-3">
+        <p className="vt text-[16px] leading-tight text-white/90">
+          {STATUS_LABEL[agent.status]}{mood === 'work' && task ? ` · ${task.name}` : mood === 'work' ? ' · обрабатывает данные' : mood === 'idle' && agent.status === 'running' ? ' · ждёт задачу' : ''}
+        </p>
+        {mood === 'work' && task && (
+          <div className="mt-2 h-1.5 w-full bg-white/10"><div className="h-full transition-all" style={{ width: `${task.progress}%`, background: col }} /></div>
+        )}
+        <div className="vt mt-2.5 grid grid-cols-3 gap-2 text-[15px] leading-tight text-cyan-100/70">
+          <span>задач<br /><b className="text-white">{agent.tasksCompleted}</b></span>
+          <span>{agent.live ? 'очередь' : 'нагрузка'}<br /><b className="text-white">{agent.live ? agent.backlog ?? 0 : `${agent.cpu}%`}</b></span>
+          <span>активен<br /><b className="text-white">{ago(agent.lastActive)}</b></span>
+        </div>
+      </div>
+
+      {chain > 1 && (
+        <p className="vt mt-2.5 text-[15px] leading-tight text-cyan-100/60">
+          {agent.status === 'running'
+            ? <>Работает в цепочке из {chain} агентов. <button onClick={onStopAll} className="text-cyan-200 underline decoration-dotted hover:text-white">Остановить всю цепочку</button></>
+            : `Запуск поднимет всю цепочку: ещё ${chain - 1} агента, нужных для работы.`}
+        </p>
+      )}
+      <div className="mt-3 flex gap-2">
+        <button onClick={onToggle} className="flex flex-1 items-center justify-center gap-1.5 border border-white/20 bg-white/[.06] py-2 text-[13px] text-white transition hover:bg-white/15">
+          {agent.status === 'running' ? <><Square size={13} />Остановить</>
+            : <><Play size={13} />{chain > 1 ? `Запустить все (${chain})` : 'Запустить'}</>}
+        </button>
+        <button onClick={onOpen} className="flex flex-1 items-center justify-center gap-1.5 border border-cyan-300/50 bg-cyan-300/10 py-2 text-[13px] text-cyan-50 transition hover:bg-cyan-300/20">
+          Подробнее<ChevronRight size={13} />
+        </button>
+      </div>
+    </motion.div>
+  )
+}

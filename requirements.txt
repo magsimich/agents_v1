@@ -1,0 +1,8 @@
+requests>=2.31
+feedparser>=6.0
+trafilatura>=1.9
+pytest>=8.0
+python-dotenv>=1.0
+pydantic>=2.5
+g4f>=6.0
+anthropic>=1.0
