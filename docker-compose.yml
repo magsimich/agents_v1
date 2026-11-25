@@ -1,0 +1,46 @@
+# Запуск:  docker compose up -d --build
+# Перед этим: скопируйте .env.example в .env и впишите свои данные (токен Telegram и т.д.).
+name: income-agent
+
+services:
+  # Сам агент: сбор -> агенты 1-3 -> Telegram. Единственный контейнер, которому нужны секреты из .env.
+  agent:
+    build: .
+    image: income-agent:local
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      TZ: ${TZ:-Europe/Moscow}
+    volumes:
+      - data:/data
+    command: ["python", "run.py"]
+
+  # Раз в 3 секунды пишет /data/status.json из базы (только чтение) — по нему панель показывает «живую» картину.
+  # Секретов не получает.
+  exporter:
+    build: .
+    image: income-agent:local
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Europe/Moscow}
+    volumes:
+      - data:/data
+    command: ["python", "export_status.py", "--watch", "3"]
+    depends_on:
+      - agent
+
+  # Веб-панель «Океан агентов»: http://localhost:8080
+  dashboard:
+    build: ./dashboard
+    image: income-agent-dashboard:local
+    restart: unless-stopped
+    ports:
+      # только с этого компьютера: у панели нет пароля. Чтобы открыть в сети, поставьте DASHBOARD_BIND=0.0.0.0
+      - "${DASHBOARD_BIND:-127.0.0.1}:${DASHBOARD_PORT:-8080}:80"
+    volumes:
+      - data:/data:ro
+    depends_on:
+      - exporter
+
+volumes:
+  data:

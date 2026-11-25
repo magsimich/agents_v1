@@ -14,8 +14,8 @@ import time
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_DB = os.path.join(HERE, "seen.db")
-DEFAULT_OUT = os.path.join(HERE, "dashboard", "public", "status.json")  # его раздаёт Vite
+DEFAULT_DB = os.getenv("DB_PATH") or os.path.join(HERE, "seen.db")
+DEFAULT_OUT = os.getenv("STATUS_OUT") or os.path.join(HERE, "dashboard", "public", "status.json")  # его раздаёт Vite
 
 # Агент считается «в работе», если его последнее действие было не раньше этого (секунд).
 ACTIVE_WINDOW = {"collector": 360, "analyst": 240, "fit": 240, "researcher": 600, "courier": 240}

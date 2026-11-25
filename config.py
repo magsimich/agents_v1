@@ -1,7 +1,8 @@
 """Настройки сбора данных. Правь этот файл под себя."""
+import os
 
 LOOKBACK_HOURS = 48          # брать материалы не старше N часов
-DB_PATH = "seen.db"          # SQLite с уже виденными материалами
+DB_PATH = os.getenv("DB_PATH", "seen.db")  # SQLite с уже виденными материалами (в Docker: /data/seen.db)
 USER_AGENT = "income-agent/0.1 (personal research script)"
 
 # --- Hacker News (Algolia API, без ключа) ---------------------------------
@@ -96,7 +97,7 @@ FULLTEXT_SKIP_HOSTS = (
 LOOP_INTERVAL_MINUTES = 5    # как часто запускать цикл
 RSS_EVERY_N_TICKS = 6        # RSS/Reddit опрашиваем реже: каждый 6-й цикл (раз в 30 минут);
                              # Hacker News - в каждом цикле. Иначе Reddit отвечает 429
-LOG_FILE = "run.log"         # лог цикла (рядом со скриптом); пусто - только консоль
+LOG_FILE = os.getenv("LOG_FILE", "run.log")  # лог цикла (рядом со скриптом); пусто - только консоль
 
 LLM_PROVIDER = "auto"        # auto: Claude, если задан ANTHROPIC_API_KEY, иначе бесплатный g4f.
                              # Можно переопределить переменной LLM_PROVIDER: auto | g4f | anthropic

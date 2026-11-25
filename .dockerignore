@@ -1,0 +1,23 @@
+# Секреты и личные данные: в образ не попадают никогда
+.env
+.env.*
+!.env.example
+profile.md
+agent/agents.py
+seen.db*
+run.log*
+
+# Не нужно в образе агента
+.git
+.venv
+venv
+__pycache__
+.pytest_cache
+dashboard
+src
+test_*.py
+conftest.py
+*.md
+uv.lock
+package-lock.json
+pyproject.toml
