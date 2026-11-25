@@ -44,6 +44,11 @@ class Storage:
                 created_at TEXT NOT NULL
             )"""
         )
+        # Колонки стопки карточек на сайте (в старых базах их нет: добавляем на лету)
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(ideas)")}
+        for name in ("swipe", "plan", "swiped_at"):
+            if name not in cols:
+                self.db.execute(f"ALTER TABLE ideas ADD COLUMN {name} TEXT")
         self.db.commit()
 
     def add_new(self, items):
@@ -81,7 +86,7 @@ class Storage:
         self.db.close()
 
     # --- Идеи и этапы 2-3 (подходит ли мне, глубокий анализ) -----------------------------------
-    _IDEA_FIELDS = {"status", "fit", "verdict", "report", "attempts"}
+    _IDEA_FIELDS = {"status", "fit", "verdict", "report", "attempts", "plan"}
 
     def add_idea(self, item_id: str, idea: dict) -> bool:
         """Сохраняет идею этапа 1. Повторно ту же (по материалу) не добавляет."""
@@ -187,3 +192,92 @@ class Storage:
             "FROM items it LEFT JOIN ideas i ON i.item_id = it.id GROUP BY it.source ORDER BY items DESC"
         ).fetchall()
         return [{k: (r[k] or 0) if k != "source" else r[k] for k in r.keys()} for r in rows]
+
+    # --- Карточки на сайте: стопки «Новые» / «Анализ» / «Архив» --------------------------------------
+    # Идея попадает в «Новые», когда агент 3 отправил по ней отчёт (status = reported). Дальше состояние
+    # хранится в колонке swipe: NULL (новая) | deep (ждёт агента 4) | deep_running | deep_done | deep_failed | archived.
+
+    DEEP_STATES = ("deep", "deep_running", "deep_done", "deep_failed")
+    _STACKS = {
+        "inbox": "status = 'reported' AND swipe IS NULL",
+        "deep": "swipe IN ('deep', 'deep_running', 'deep_done', 'deep_failed')",
+        "archive": "swipe = 'archived'",
+    }
+    # из какого состояния (None = новая) в какое можно перейти
+    _TRANSITIONS = {
+        "deep": ({None, "archived", "deep_failed"}, "deep"),
+        "archive": ({None, "deep_done", "deep_failed"}, "archived"),
+        "restore": ({"archived"}, None),
+        "retry": ({"deep_failed"}, "deep"),
+    }
+
+    def cards(self, stack: str, limit: int = 50) -> list:
+        """Идеи стопки вместе с исходным материалом, самые свежие сверху."""
+        if stack not in self._STACKS:
+            raise ValueError(f"неизвестная стопка: {stack!r}")
+        order = "i.id DESC" if stack == "inbox" else "COALESCE(i.swiped_at, i.updated_at) DESC"
+        rows = self.db.execute(
+            "SELECT i.*, it.title AS item_title, it.url AS item_url, it.discussion AS item_discussion, "
+            "it.source AS item_source FROM ideas i LEFT JOIN items it ON it.id = i.item_id "
+            f"WHERE {self._STACKS[stack].replace('status', 'i.status').replace('swipe', 'i.swipe')} "
+            f"ORDER BY {order} LIMIT ?", (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def card(self, idea_id: int):
+        r = self.db.execute(
+            "SELECT i.*, it.title AS item_title, it.url AS item_url, it.discussion AS item_discussion, "
+            "it.source AS item_source FROM ideas i LEFT JOIN items it ON it.id = i.item_id WHERE i.id = ?",
+            (idea_id,),
+        ).fetchone()
+        return dict(r) if r else None
+
+    def card_counts(self) -> dict:
+        n = {"inbox": 0, "deep": 0, "archive": 0, "deep_running": 0, "deep_done": 0, "deep_failed": 0}
+        for stack, cond in self._STACKS.items():
+            n[stack] = self.db.execute(f"SELECT COUNT(*) FROM ideas WHERE {cond}").fetchone()[0]
+        for state in ("deep", "deep_running", "deep_done", "deep_failed"):
+            n[state if state != "deep" else "deep_queued"] = self.db.execute(
+                "SELECT COUNT(*) FROM ideas WHERE swipe = ?", (state,)).fetchone()[0]
+        return n
+
+    def card_action(self, idea_id: int, action: str) -> str:
+        """Свайп или кнопка: deep | archive | restore | retry. Возвращает новое состояние ('inbox' для NULL).
+
+        ValueError - неизвестное действие или идеи нет, LookupError - из текущего состояния так нельзя.
+        """
+        if action not in self._TRANSITIONS:
+            raise ValueError(f"неизвестное действие: {action!r}")
+        row = self.get_idea(idea_id)
+        if row is None or row["status"] != "reported":
+            raise ValueError("такой карточки нет")
+        allowed, target = self._TRANSITIONS[action]
+        if row["swipe"] not in allowed:
+            raise LookupError(f"из состояния {row['swipe'] or 'inbox'} действие {action} недоступно")
+        self.db.execute("UPDATE ideas SET swipe = ?, swiped_at = ? WHERE id = ?",
+                        (target, datetime.now(timezone.utc).isoformat(), idea_id))
+        self.db.commit()
+        return target or "inbox"
+
+    def claim_deep_job(self):
+        """Берёт самую раннюю идею, которую смахнули влево, и помечает её «в работе». Нет работы - None."""
+        row = self.db.execute(
+            "SELECT * FROM ideas WHERE swipe = 'deep' AND status = 'reported' ORDER BY swiped_at, id LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        cur = self.db.execute("UPDATE ideas SET swipe = 'deep_running' WHERE id = ? AND swipe = 'deep'", (row["id"],))
+        self.db.commit()
+        return dict(row) if cur.rowcount else None
+
+    def finish_deep_job(self, idea_id: int, plan_json: str, ok: bool):
+        self.db.execute("UPDATE ideas SET swipe = ?, plan = ?, swiped_at = ? WHERE id = ?",
+                        ("deep_done" if ok else "deep_failed", plan_json,
+                         datetime.now(timezone.utc).isoformat(), idea_id))
+        self.db.commit()
+
+    def requeue_stale_deep(self) -> int:
+        """После падения агента задачи «в работе» вернуть в очередь."""
+        cur = self.db.execute("UPDATE ideas SET swipe = 'deep' WHERE swipe = 'deep_running'")
+        self.db.commit()
+        return cur.rowcount

@@ -2,12 +2,13 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
-  Activity, BarChart3, Bot, ChevronRight, LayoutGrid, ListChecks, Play, Plus, Settings as Gear, Square, Users, X,
+  Activity, BarChart3, Bot, ChevronRight, Layers, LayoutGrid, ListChecks, Play, Plus, Settings as Gear, Square, Users, X,
 } from 'lucide-react'
 import { useStore } from '../store/store'
 import { computeLayout, OceanEngine, type Mood, type SceneAgent } from '../components/ocean/engine'
 import { HUE_COLOR } from '../components/ocean/sprites'
 import { groupOf } from '../lib/pipeline'
+import { getSummary } from '../lib/cardsApi'
 import { ago, STATUS_LABEL } from '../lib/utils'
 import type { Agent } from '../types'
 
@@ -20,6 +21,7 @@ const splitName = (n: string) => {
 }
 
 const HUB: { to: string; icon: typeof Bot; title: string; desc: string }[] = [
+  { to: '/cards', icon: Layers, title: 'Хранилище идей', desc: 'Карточки из Telegram: свайп влево — глубокий анализ, вправо — архив' },
   { to: '/overview', icon: LayoutGrid, title: 'Обзор', desc: 'Метрики, график активности, лента событий' },
   { to: '/agents', icon: Bot, title: 'Агенты', desc: 'Список, поиск, запуск и остановка, импорт' },
   { to: '/tasks', icon: ListChecks, title: 'Задачи', desc: 'Очередь, статусы, перезапуск, создание' },
@@ -39,6 +41,7 @@ export default function Ocean() {
   const [sel, setSel] = useState<string | null>(null)
   const [hub, setHub] = useState(false)
   const [stats, setStats] = useState({ inFlight: 0, total: 0 })
+  const [fresh, setFresh] = useState(0)          // новых карточек в хранилище
 
   /* размер экрана → масштаб пикселя */
   useLayoutEffect(() => {
@@ -62,6 +65,14 @@ export default function Ocean() {
     e.start()
     const t = setInterval(() => setStats({ inFlight: e.stats.inFlight, total: e.stats.total }), 400)
     return () => { clearInterval(t); e.stop(); eng.current = null }
+  }, [])
+
+  useEffect(() => {
+    let dead = false
+    const pull = () => getSummary().then(x => { if (!dead) setFresh(x.inbox) }).catch(() => { if (!dead) setFresh(0) })
+    pull()
+    const t = setInterval(pull, 8000)
+    return () => { dead = true; clearInterval(t) }
   }, [])
 
   const layout = useMemo(
@@ -151,10 +162,19 @@ export default function Ocean() {
             <span className="px-chip hidden sm:inline-flex">передано <b>{stats.total}</b></span>
           </div>
         </div>
-        <button onClick={() => { setSel(null); setHub(true) }} aria-label="Настройки" title="Настройки"
-          className="px-box pointer-events-auto grid h-10 w-10 shrink-0 place-items-center text-cyan-100 transition hover:text-white hover:brightness-125 sm:h-11 sm:w-11">
-          <Gear size={19} strokeWidth={2.2} />
-        </button>
+        <div className="pointer-events-auto flex shrink-0 gap-2">
+          <button onClick={() => nav('/cards')} aria-label={`Хранилище идей${fresh ? `, новых: ${fresh}` : ''}`} title="Хранилище идей"
+            className="px-box relative grid h-10 w-10 place-items-center text-cyan-100 transition hover:text-white hover:brightness-125 sm:h-11 sm:w-11">
+            <Layers size={19} strokeWidth={2.2} />
+            {fresh > 0 && (
+              <span className="px-font absolute -right-2 -top-2 grid min-w-5 place-items-center bg-fuchsia-500 px-1 py-1 text-[8px] leading-none text-white shadow-[0_0_10px_rgb(217_70_239/.8)]">{fresh}</span>
+            )}
+          </button>
+          <button onClick={() => { setSel(null); setHub(true) }} aria-label="Настройки" title="Настройки"
+            className="px-box grid h-10 w-10 shrink-0 place-items-center text-cyan-100 transition hover:text-white hover:brightness-125 sm:h-11 sm:w-11">
+            <Gear size={19} strokeWidth={2.2} />
+          </button>
+        </div>
       </div>
 
       {/* лента событий */}

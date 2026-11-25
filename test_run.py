@@ -240,6 +240,7 @@ def test_loop_survives_a_crashing_cycle_and_waits_between_cycles(world, tmp_path
     monkeypatch.setattr(run, "load_dotenv", lambda *a, **k: None)
     monkeypatch.setattr(collect, "make_session", lambda: object())
     ticks, pauses = [], []
+    clock = [0.0]                                               # поддельные часы: sleep двигает время
 
     def flaky_tick(self):
         ticks.append(1)
@@ -248,14 +249,18 @@ def test_loop_survives_a_crashing_cycle_and_waits_between_cycles(world, tmp_path
 
     def sleep(seconds):
         pauses.append(seconds)
-        if len(pauses) == 2:
+        clock[0] += seconds
+        if clock[0] >= 600:                                     # прошло два интервала по 5 минут
             raise KeyboardInterrupt
 
     monkeypatch.setattr(run.Runner, "tick", flaky_tick)
     monkeypatch.setattr(run.time, "sleep", sleep)
+    monkeypatch.setattr(run.time, "monotonic", lambda: clock[0])
     assert run.main(["--interval", "5"]) == 0
     assert len(ticks) == 2                                      # после падения первого цикла второй запущен
-    assert all(0 < p <= 300 for p in pauses)
+    # пауза режется на короткие куски: между ними проверяется очередь «смахнутых» идей
+    assert all(0 < p <= config.SWIPE_CHECK_SECONDS for p in pauses)
+    assert sum(pauses) >= 600 - 1e-6
 
 
 def test_provider_flag_overrides_env(world, tmp_path, monkeypatch):

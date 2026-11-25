@@ -438,12 +438,13 @@ class Clock:
         self.now += seconds
 
 
-def test_wait_without_telegram_is_a_plain_sleep(storage, monkeypatch):
+def test_wait_without_telegram_sleeps_in_short_slices(storage, monkeypatch):
+    """Без Telegram просто спим, но короткими кусками: между ними проверяется очередь «смахнутых» идей."""
     clock = Clock()
     monkeypatch.setattr(run.time, "monotonic", clock.monotonic)
     monkeypatch.setattr(run.time, "sleep", clock.sleep)
     make_runner(storage, None, FakeTelegram(configured=False), []).wait(300)
-    assert clock.sleeps == [300]
+    assert clock.sleeps == [config.SWIPE_CHECK_SECONDS] * 30
 
 
 def test_wait_long_polls_telegram_until_the_next_cycle(storage, monkeypatch):

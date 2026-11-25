@@ -30,6 +30,7 @@ import config
 import deep
 import feedback
 import fit
+import launch
 import llm
 import notify
 import reports
@@ -106,7 +107,44 @@ class Runner:
             self._poll(0)                  # принять уже нажатые кнопки и команды, не дожидаясь паузы между циклами
         except Exception as exc:  # noqa: BLE001
             log.error("приём ответов из Telegram не удался: %s", type(exc).__name__)
+        self.process_swipes()
         return res
+
+    # --- Агент 4: идеи, смахнутые влево на сайте -------------------------------------------------
+
+    def process_swipes(self, limit: int = 1) -> int:
+        """Делает глубокий план запуска для идей, которые смахнули влево. Результат уходит в стопку «Анализ» на сайте.
+
+        Вызывается и в конце цикла, и во время ожидания между циклами, поэтому план начинается через секунды после свайпа.
+        Сбой одной идеи не роняет цикл: карточка получает состояние «сбой», на сайте её можно повторить.
+        """
+        done = 0
+        while done < limit:
+            try:
+                row = self.storage.claim_deep_job()
+            except Exception as exc:  # noqa: BLE001 - база занята: попробуем в следующий раз
+                log.error("очередь планов запуска недоступна: %s", type(exc).__name__)
+                return done
+            if row is None:
+                break
+            done += 1
+            item = self.storage.get_item(row["item_id"])
+            log.info("Агент 4: план запуска для идеи «%s»", row["niche"])
+            try:
+                if item is None:
+                    raise deep.DeepError("исходный материал не найден")
+                verdict = json.loads(row["verdict"]) if row["verdict"] else {}
+                report_data = json.loads(row["report"]) if row["report"] else None
+                plan, sources, queries = launch.research(
+                    self.session, item, row, verdict, report_data, self.profile, ask=self.ask)
+            except Exception as exc:  # noqa: BLE001 - DeepError и любые сбои поиска
+                msg = redact(f"{type(exc).__name__}: {exc}")
+                log.warning("Агент 4: не удалось: %s", msg[:200])
+                self.storage.finish_deep_job(row["id"], launch.dump_error(msg), ok=False)
+                continue
+            self.storage.finish_deep_job(row["id"], launch.dump(plan, sources, queries), ok=True)
+            log.info("Агент 4: план по идее «%s» готов", row["niche"])
+        return done
 
     # --- Обратная связь из Telegram ---------------------------------------------------------------
 
@@ -131,15 +169,22 @@ class Runner:
 
     def wait(self, seconds: float):
         """Пауза между циклами. Если Telegram настроен, всё это время принимаем ваши нажатия (долгий опрос),
-        поэтому кнопки отвечают сразу, а не раз в 5 минут."""
+        поэтому кнопки отвечают сразу, а не раз в 5 минут. Между опросами берём в работу идеи, смахнутые влево на сайте."""
         end = time.monotonic() + seconds
         while True:
             left = end - time.monotonic()
             if left <= 0:
                 return
-            if not self.telegram.configured():
-                time.sleep(left)
+            try:
+                self.process_swipes()
+            except Exception as exc:  # noqa: BLE001
+                log.error("планы запуска: %s", type(exc).__name__)
+            left = end - time.monotonic()
+            if left <= 0:
                 return
+            if not self.telegram.configured():
+                time.sleep(min(left, config.SWIPE_CHECK_SECONDS))
+                continue
             try:
                 ok = self._poll(timeout=min(25, max(1, int(left))))
             except Exception as exc:  # noqa: BLE001
@@ -349,6 +394,7 @@ def main(argv=None):
     db_path = db_path if db_path.is_absolute() else BASE_DIR / db_path  # не зависит от текущей папки
     profile_text = userprofile.load()
     storage = Storage(str(db_path))
+    storage.requeue_stale_deep()
     if args.reanalyze:
         log.info("Повторный анализ: возвращено в очередь материалов %d (за %g ч)",
                  storage.requeue_recent(args.reanalyze), args.reanalyze)

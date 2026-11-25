@@ -29,6 +29,20 @@ services:
     depends_on:
       - agent
 
+  # API для сайта: карточки идей и свайпы. Сам ничего не анализирует (план запуска делает agent), секретов не получает.
+  api:
+    build: .
+    image: income-agent:local
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Europe/Moscow}
+      API_HOST: 0.0.0.0           # порт наружу не публикуется: к API ходит только nginx из контейнера dashboard
+    volumes:
+      - data:/data
+    command: ["python", "api.py"]
+    depends_on:
+      - agent
+
   # Веб-панель «Океан агентов»: http://localhost:8080
   dashboard:
     build: ./dashboard
@@ -41,6 +55,7 @@ services:
       - data:/data:ro
     depends_on:
       - exporter
+      - api
 
 volumes:
   data:

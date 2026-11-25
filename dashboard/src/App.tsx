@@ -2,6 +2,7 @@ import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { AnimatePresence, motion } from 'framer-motion'
 import AppLayout from './components/layout/AppLayout'
 import Ocean from './pages/Ocean'
+import Cards from './pages/Cards'
 import Overview from './pages/Overview'
 import Agents from './pages/Agents'
 import AgentDetail from './pages/AgentDetail'
@@ -26,6 +27,7 @@ export default function App() {
     <Routes>
       {/* Главный экран — океан с агентами. Весь остальной функционал живёт за кнопкой «Настройки». */}
       <Route path="/" element={<Ocean />} />
+      <Route path="/cards" element={<Cards />} />
       <Route element={<AppLayout />}>
         <Route path="/overview" element={<Page key="o"><Overview /></Page>} />
         <Route path="/agents" element={<Page key="a"><Agents /></Page>} />
