@@ -78,6 +78,7 @@ class Runner:
 
     def tick(self) -> TickResult:
         res = TickResult()
+        self.process_swipes()              # идеи, смахнутые влево на сайте, не ждут конца сбора и анализа
         # Hacker News - в каждом цикле, медленные источники (dev.to, RSS/Reddit) - реже
         use_rss = self.tick_no % config.RSS_EVERY_N_TICKS == 0
         self.tick_no += 1
@@ -142,8 +143,16 @@ class Runner:
                 log.warning("Агент 4: не удалось: %s", msg[:200])
                 self.storage.finish_deep_job(row["id"], launch.dump_error(msg), ok=False)
                 continue
-            self.storage.finish_deep_job(row["id"], launch.dump(plan, sources, queries), ok=True)
+            dumped = launch.dump(plan, sources, queries)
+            self.storage.finish_deep_job(row["id"], dumped, ok=True)
             log.info("Агент 4: план по идее «%s» готов", row["niche"])
+            try:                       # копия плана в Telegram; сбой отправки карточку не портит: план есть на сайте
+                if self._send(reports.format_plan(item, row, json.loads(dumped))):
+                    log.info("Агент 4: план по идее «%s» отправлен в Telegram", row["niche"])
+                else:
+                    log.warning("Агент 4: план по идее «%s» не отправлен в Telegram (он есть на сайте)", row["niche"])
+            except Exception as exc:  # noqa: BLE001
+                log.error("план не отправлен в Telegram: %s", redact(f"{type(exc).__name__}: {exc}")[:200])
         return done
 
     # --- Обратная связь из Telegram ---------------------------------------------------------------

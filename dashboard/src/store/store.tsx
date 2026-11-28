@@ -162,6 +162,12 @@ interface Store extends AppState {
   startAgent: (id: string) => void
   /** all = остановить и всю цепочку, а не только этого агента */
   stopAgent: (id: string, all?: boolean) => void
+  /** Схема связей на сцене. null — вернуть стандартную цепочку. */
+  setLinks: (links: { from: string; to: string }[] | null) => void
+  /** Поставить агента в точку сцены (доли экрана). orient: l — широкий экран, p — узкий. */
+  moveAgent: (orient: 'l' | 'p', id: string, x: number, y: number) => void
+  /** Вернуть стандартную расстановку и связи. */
+  resetScene: () => void
   createAgent: (a: NewAgent, run?: boolean) => string
   updateAgent: (id: string, patch: Partial<Agent>) => void
   deleteAgent: (id: string) => void
@@ -228,7 +234,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     startAgent: id => up(s => {
       const main = s.agents.find(x => x.id === id)
       if (!main) return s
-      const ids = groupOf(s.agents, id).filter(i => s.agents.find(x => x.id === i)?.status !== 'running')
+      const ids = groupOf(s.agents, id, s.links).filter(i => s.agents.find(x => x.id === i)?.status !== 'running')
       if (!ids.length) return s
       let n = s
       for (const i of ids) {
@@ -244,7 +250,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     stopAgent: (id, all) => up(s => {
       const a = s.agents.find(x => x.id === id)
       if (!a) return s
-      const ids = (all ? groupOf(s.agents, id) : [id]).filter(i => s.agents.find(x => x.id === i)?.status !== 'paused')
+      const ids = (all ? groupOf(s.agents, id, s.links) : [id]).filter(i => s.agents.find(x => x.id === i)?.status !== 'paused')
       if (!ids.length) return s
       let n = s
       for (const i of ids) {
@@ -272,12 +278,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       })
       return id
     },
+    moveAgent: (orient, id, x, y) => up(s => ({ ...s, positions: { ...s.positions, [orient]: { ...s.positions?.[orient], [id]: { x, y } } } })),
+    resetScene: () => up(s => pushEvent({ ...s, links: null, positions: undefined }, 'system', 'Расстановка и связи на сцене сброшены')),
+    setLinks: links => up(s => pushEvent({ ...s, links }, 'system', links ? 'Схема связей между агентами изменена' : 'Схема связей сброшена к стандартной')),
     updateAgent: (id, patch) => up(s => mapAgent(s, id, a => ({ ...a, ...patch }))),
     deleteAgent: id => up(s => {
       const a = s.agents.find(x => x.id === id)
       if (!a) return s
       const logs = { ...s.logs }; delete logs[id]
-      const n = { ...s, agents: s.agents.filter(x => x.id !== id), tasks: s.tasks.filter(t => t.agentId !== id), logs }
+      const n = { ...s, agents: s.agents.filter(x => x.id !== id), tasks: s.tasks.filter(t => t.agentId !== id), logs,
+        links: s.links ? s.links.filter(l => l.from !== id && l.to !== id) : s.links,
+        positions: s.positions && Object.fromEntries(Object.entries(s.positions).map(([k, v]) => [k, Object.fromEntries(Object.entries(v ?? {}).filter(([i]) => i !== id))])) }
       return pushEvent(n, 'system', `Агент «${a.name}» удалён`)
     }),
     createTask: p => {

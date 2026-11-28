@@ -18,7 +18,7 @@ export interface Layout {
 const PIPE = PIPE_KEYS
 const KNOWN = KNOWN_LINKS
 
-export function computeLayout(list: { id: string; real?: string }[], w: number, h: number): Layout {
+export function computeLayout(list: { id: string; real?: string }[], w: number, h: number, custom?: SceneLink[] | null): Layout {
   const portrait = w < h * 0.85
   const pipe = PIPE.map(k => list.find(a => a.real === k)).filter(Boolean) as { id: string; real?: string }[]
   const chain = pipe.length >= 2 ? pipe : list
@@ -45,6 +45,15 @@ export function computeLayout(list: { id: string; real?: string }[], w: number, 
     })
   }
 
+  if (custom) {   // схема, которую пользователь собрал вручную: берём как есть, выбросив связи с несуществующими агентами
+    const ids = new Set(list.map(a => a.id)), seen = new Set<string>(), links: SceneLink[] = []
+    for (const k of custom) {
+      const key = `${k.from}>${k.to}`
+      if (k.from !== k.to && ids.has(k.from) && ids.has(k.to) && !seen.has(key)) { seen.add(key); links.push({ from: k.from, to: k.to }) }
+    }
+    return { w, h, portrait, pos, links }
+  }
+
   const links: SceneLink[] = []
   for (let i = 0; i + 1 < chain.length; i++) links.push({ from: chain[i].id, to: chain[i + 1].id })
   for (const a of extras) {
@@ -58,6 +67,28 @@ export function computeLayout(list: { id: string; real?: string }[], w: number, 
     if (best) links.push({ from: a.id, to: best.id })
   }
   return { w, h, portrait, pos, links }
+}
+
+/** Узел-«порт» над головой агента: отсюда выходят и сюда приходят нити. */
+export const PORT_DY = 18
+
+/** Точки дуги между портами двух агентов. Общая для сцены и для редактора связей (одна и та же кривая). */
+export function linkPoints(A: { x: number; y: number }, B: { x: number; y: number }, w: number): [number, number][] {
+  const ax = A.x, ay = A.y - PORT_DY, bx = B.x, by = B.y - PORT_DY
+  const dx = bx - ax, dy = by - ay, len = Math.hypot(dx, dy) || 1
+  const mx = (ax + bx) / 2, my = (ay + by) / 2
+  let nx = -dy / len, ny = dx / len
+  if (ny > 0) { nx = -nx; ny = -ny }
+  if (Math.abs(ny) < 0.35 && nx * (mx - w / 2) < 0) { nx = -nx; ny = -ny }
+  const bulge = Math.max(8, len * 0.26)
+  const cx = mx + nx * bulge, cy = my + ny * bulge
+  const n = Math.max(18, Math.ceil(len / 1.4))
+  const pts: [number, number][] = []
+  for (let i = 0; i <= n; i++) {
+    const t = i / n, u = 1 - t
+    pts.push([u * u * ax + 2 * u * t * cx + t * t * bx, u * u * ay + 2 * u * t * cy + t * t * by])
+  }
+  return pts
 }
 
 /* ───────────────────────── утилиты ───────────────────────── */
@@ -161,8 +192,16 @@ export class OceanEngine {
   }
 
   setLayout(l: Layout) {
+    const prev = this.layout
     this.layout = l
-    this.rebuildLinks()
+    const same = !!prev && prev.links.length === l.links.length && this.links.length === l.links.length &&
+      l.links.every((k, i) => k.from === this.links[i]?.a && k.to === this.links[i]?.b)
+    if (same) {
+      // агента передвинули: нити изгибаются по-новому, а летящие пакеты остаются
+      for (const lk of this.links) lk.pts = linkPoints(l.pos[lk.a], l.pos[lk.b], l.w)
+    } else {
+      this.rebuildLinks()
+    }
   }
 
   /** Новое состояние агентов из стора. Рост счётчика выполненных задач запускает «пачку» данных. */
@@ -354,20 +393,7 @@ export class OceanEngine {
     for (const k of l.links) {
       const A = l.pos[k.from], B = l.pos[k.to]
       if (!A || !B) continue
-      const ax = A.x, ay = A.y - 18, bx = B.x, by = B.y - 18
-      const dx = bx - ax, dy = by - ay, len = Math.hypot(dx, dy) || 1
-      const mx = (ax + bx) / 2, my = (ay + by) / 2
-      let nx = -dy / len, ny = dx / len
-      if (ny > 0) { nx = -nx; ny = -ny }
-      if (Math.abs(ny) < 0.35 && nx * (mx - l.w / 2) < 0) { nx = -nx; ny = -ny }
-      const bulge = Math.max(8, len * 0.26)
-      const cx = mx + nx * bulge, cy = my + ny * bulge
-      const n = Math.max(18, Math.ceil(len / 1.4))
-      const pts: [number, number][] = []
-      for (let i = 0; i <= n; i++) {
-        const t = i / n, u = 1 - t
-        pts.push([u * u * ax + 2 * u * t * cx + t * t * bx, u * u * ay + 2 * u * t * cy + t * t * by])
-      }
+      const pts = linkPoints(A, B, l.w)
       this.links.push({ a: k.from, b: k.to, pts, acc: Math.random(), burst: 0, bAcc: 0 })
     }
   }
@@ -593,6 +619,21 @@ export class OceanEngine {
         }
       }
     }
+    // стрелка у приёмника: видно, в какую сторону идут данные
+    for (const l of this.links) {
+      const A = this.agents.get(l.a), B = this.agents.get(l.b)
+      if (!A || !B) continue
+      const n = l.pts.length
+      const [tx, ty] = l.pts[Math.max(0, n - 5)], [px, py] = l.pts[Math.max(0, n - 9)]
+      const dl = Math.hypot(tx - px, ty - py) || 1
+      const ux = (tx - px) / dl, uy = (ty - py) / dl
+      g.fillStyle = css(mix(A.rgb, [255, 255, 255], 0.4), A.mood === 'work' ? 0.95 : 0.6)
+      for (const side of [-1, 1]) {
+        for (let k = 1; k <= 3; k++) this.r(tx - ux * k * 1.2 - uy * side * k * 0.9, ty - uy * k * 1.2 + ux * side * k * 0.9)
+      }
+      this.r(tx, ty)
+    }
+
     for (const p of this.packets) {
       const l = this.links[p.l]
       const A = this.agents.get(l.a)

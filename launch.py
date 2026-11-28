@@ -114,12 +114,25 @@ class Plan(_Texts):
         return _plain_list(v)
 
 
+def _scrub(value):
+    """Знаки сравнения нейронка пишет по делу («<10 клиентов»), а они запрещены как разметка: заменяем словами,
+    а не отбраковываем весь план. Ссылки и @-упоминания по-прежнему отбрасываются проверкой textsafe.plain."""
+    if isinstance(value, str):
+        return (value.replace("<=", "не более ").replace(">=", "не менее ")
+                .replace("<", "менее ").replace(">", "более ").replace("`", ""))
+    if isinstance(value, list):
+        return [_scrub(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _scrub(v) for k, v in value.items()}
+    return value
+
+
 def parse_plan(text: str, n_sources: int) -> Plan:
     data = analyze.find_json(text, "plan")
     if data is None or not isinstance(data["plan"], dict):
         raise DeepError("ответ нейронки не удалось разобрать")
     try:
-        plan = Plan.model_validate(data["plan"])
+        plan = Plan.model_validate(_scrub(data["plan"]))
     except ValidationError as exc:
         raise DeepError(f"план не прошёл проверку: {analyze._why(exc)}") from exc
     known = [c for c in plan.competitors if 1 <= c.source <= n_sources]   # конкурент без источника - выдумка
@@ -165,11 +178,21 @@ def research(session, item, idea_row, verdict: dict, report_data, profile, ask=N
     log.info("агент 4: запросов %d, источников %d", len(queries), len(sources))
     block = build_block(profile, idea_row, verdict, (report_data or {}).get("report") or {}, sources)
     user = f"{LAUNCH_INSTRUCTION}\n\n{LAUNCH_FORMAT}\n\n{block}"
-    try:
-        text = ask(LAUNCH_SYSTEM, user)
-    except llm.LLMError as exc:
-        raise DeepError(f"нейронка не ответила: {exc}") from exc
-    return parse_plan(text, len(sources)), sources, queries
+    for attempt in (1, 2):
+        try:
+            text = ask(LAUNCH_SYSTEM, user)
+        except llm.LLMError as exc:
+            raise DeepError(f"нейронка не ответила: {exc}") from exc
+        try:
+            return parse_plan(text, len(sources)), sources, queries
+        except DeepError as exc:
+            if attempt == 2:
+                raise
+            # одна повторная попытка: говорим нейронке, что не прошло проверку (текст ошибки без значений из ответа)
+            log.warning("агент 4: план отклонён (%s), прошу переписать", exc)
+            user = (f"{LAUNCH_INSTRUCTION}\n\n{LAUNCH_FORMAT}\n\n{block}\n\nYour previous reply was rejected: {exc}. "
+                    "Reply again with ONLY the JSON object. Do not use URLs, www, t.me, @mentions or the characters < > ` in any field.")
+    raise DeepError("план не получен")  # недостижимо: нужно для проверки типов
 
 
 def dump(plan: Plan, sources, queries) -> str:

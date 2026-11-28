@@ -114,4 +114,8 @@ export interface AppState {
   notifications: AppNotification[]
   settings: Settings
   live: LiveStatus | null
+  /** Схема связей между агентами, которую правил пользователь. null/нет = стандартная цепочка. */
+  links?: { from: string; to: string }[] | null
+  /** Где пользователь поставил агентов на сцене (доли экрана 0..1), отдельно для широкого (l) и узкого (p) экрана. */
+  positions?: Partial<Record<'l' | 'p', Record<string, { x: number; y: number }>>>
 }

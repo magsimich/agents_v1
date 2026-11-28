@@ -155,8 +155,9 @@ class FakeSession:
         raise RuntimeError("сети нет")
 
 
-def make_runner(st, ask):
-    return run.Runner(FakeSession(), st, ask=ask, send=lambda *a, **k: True, sleep=lambda s: None, profile="Профиль")
+def make_runner(st, ask, sent=None):
+    send = (lambda text, *a, **k: sent.append(text) or True) if sent is not None else (lambda *a, **k: True)
+    return run.Runner(FakeSession(), st, ask=ask, send=send, sleep=lambda s: None, profile="Профиль")
 
 
 def test_runner_builds_plan_for_swiped_card(st, monkeypatch):
@@ -192,3 +193,79 @@ def test_runner_marks_failure_and_allows_retry(st, monkeypatch):
 def test_no_jobs_no_llm_calls(st):
     add(st, 1)
     assert make_runner(st, lambda s, u: pytest.fail("нейронку звать не нужно")).process_swipes() == 0
+
+
+def test_plan_is_also_sent_to_telegram(st, monkeypatch):
+    a = add(st, 1)
+    st.card_action(a, "deep")
+    monkeypatch.setattr(launch.deep, "gather_sources", lambda s, item, q: [
+        Source(1, "origin", "Post 1", "https://ex.com/1", "t"), Source(2, "hn_story", "Acme", "https://ex.com/a", "t")])
+    sent = []
+    make_runner(st, lambda s, u: json.dumps(PLAN), sent).process_swipes()
+    assert len(sent) == 1 and len(sent[0]) <= 4000
+    assert "план запуска" in sent[0] and "Acme" in sent[0] and "Выдуманный" not in sent[0]
+    assert '<a href="https://ex.com/a">' in sent[0]
+
+
+def test_telegram_failure_does_not_break_the_card(st, monkeypatch):
+    a = add(st, 1)
+    st.card_action(a, "deep")
+    monkeypatch.setattr(launch.deep, "gather_sources", lambda s, item, q: [Source(1, "origin", "t", "https://x", "t"), Source(2, "hn_story", "A", "https://y", "t")])
+    r = run.Runner(FakeSession(), st, ask=lambda s, u: json.dumps(PLAN), send=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("tg down")),
+                   sleep=lambda s: None, profile="Профиль")
+    r.process_swipes()
+    assert st.card(a)["swipe"] == "deep_done"
+
+
+def test_swipes_are_taken_at_the_start_of_a_tick(st, monkeypatch):
+    a = add(st, 1)
+    st.card_action(a, "deep")
+    order = []
+    r = make_runner(st, lambda s, u: "x")
+    monkeypatch.setattr(r, "process_swipes", lambda limit=1: order.append("swipes") or 0)
+    monkeypatch.setattr(run.collect, "collect_new", lambda *a, **k: order.append("collect") or ([], []))
+    r.tick()
+    assert order[0] == "swipes"
+
+
+def test_comparison_signs_are_reworded_not_rejected():
+    ok = json.loads(json.dumps(PLAN))
+    ok["plan"]["risks"] = ["Если <10 клиентов за месяц, остановиться"]
+    ok["plan"]["metrics"] = "Нужно >=5 оплат за месяц, иначе стоп."
+    plan = launch.parse_plan(json.dumps(ok), 3)
+    assert plan.risks == ["Если менее 10 клиентов за месяц, остановиться"]
+    assert plan.metrics.startswith("Нужно не менее 5 оплат")
+
+
+def test_links_are_still_rejected_even_after_scrubbing():
+    bad = json.loads(json.dumps(PLAN))
+    bad["plan"]["risks"] = ["Смотрите www.evil.example"]
+    with pytest.raises(DeepError):
+        launch.parse_plan(json.dumps(bad), 3)
+
+
+def test_agent4_retries_once_with_the_reason(monkeypatch):
+    monkeypatch.setattr(launch.deep, "gather_sources", lambda s, item, q: [
+        Source(1, "origin", "t", "https://x", "t"), Source(2, "hn_story", "A", "https://y", "t")])
+    bad = json.loads(json.dumps(PLAN))
+    bad["plan"]["risks"] = ["Пишите на t.me/evil"]
+    calls = []
+
+    def ask(system, user):
+        calls.append(user)
+        return json.dumps(bad if len(calls) == 1 else PLAN)
+
+    item = Item(id="i", source="hn", title="T", url="https://x", text="b")
+    row = {"niche": "Н", "method": "М", "income": "1", "takeaway": "В"}
+    plan, _, _ = launch.research(object(), item, row, {}, {"queries": ["a b"]}, "профиль", ask=ask)
+    assert len(calls) == 2 and "previous reply was rejected" in calls[1] and plan.headline.startswith("Продаём")
+
+
+def test_agent4_gives_up_after_second_bad_reply(monkeypatch):
+    monkeypatch.setattr(launch.deep, "gather_sources", lambda s, item, q: [Source(1, "origin", "t", "https://x", "t")])
+    item = Item(id="i", source="hn", title="T", url="https://x", text="b")
+    row = {"niche": "Н", "method": "М", "income": "1", "takeaway": "В"}
+    n = []
+    with pytest.raises(DeepError):
+        launch.research(object(), item, row, {}, {"queries": ["a b"]}, "п", ask=lambda s, u: n.append(1) or "мусор")
+    assert len(n) == 2

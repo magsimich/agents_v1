@@ -2,10 +2,10 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
-  Activity, BarChart3, Bot, ChevronRight, Layers, LayoutGrid, ListChecks, Play, Plus, Settings as Gear, Square, Users, X,
+  Activity, BarChart3, Bot, Check, ChevronRight, Layers, LayoutGrid, Link2, ListChecks, Play, Plus, RotateCcw, Settings as Gear, Square, Users, X,
 } from 'lucide-react'
 import { useStore } from '../store/store'
-import { computeLayout, OceanEngine, type Mood, type SceneAgent } from '../components/ocean/engine'
+import { computeLayout, linkPoints, OceanEngine, PORT_DY, type Mood, type SceneAgent } from '../components/ocean/engine'
 import { HUE_COLOR } from '../components/ocean/sprites'
 import { groupOf } from '../lib/pipeline'
 import { getSummary } from '../lib/cardsApi'
@@ -32,7 +32,7 @@ const HUB: { to: string; icon: typeof Bot; title: string; desc: string }[] = [
 ]
 
 export default function Ocean() {
-  const { agents, tasks, events, live, settings, loading, startAgent, stopAgent, updateSettings } = useStore()
+  const { agents, tasks, events, live, settings, loading, links, positions, startAgent, stopAgent, setLinks, moveAgent, resetScene, updateSettings } = useStore()
   const nav = useNavigate()
   const wrap = useRef<HTMLDivElement>(null)
   const cvs = useRef<HTMLCanvasElement>(null)
@@ -42,6 +42,15 @@ export default function Ocean() {
   const [hub, setHub] = useState(false)
   const [stats, setStats] = useState({ inFlight: 0, total: 0 })
   const [fresh, setFresh] = useState(0)          // новых карточек в хранилище
+  const [edit, setEdit] = useState(false)        // режим редактирования связей
+  const [drag, setDrag] = useState<{ from: string; x: number; y: number; over: string | null } | null>(null)
+  const dragRef = useRef(drag)                // то же значение, но читается сразу: события указателя приходят быстрее перерисовки
+  const setDragBoth = (v: typeof drag) => { dragRef.current = v; setDrag(v) }
+  const [pick, setPick] = useState<string | null>(null)   // агент, выбранный касанием как «откуда»
+  const [note, setNote] = useState<string | null>(null)
+  const [moving, setMoving] = useState<{ id: string; x: number; y: number } | null>(null)   // агент, которого сейчас двигают
+  const movingRef = useRef<{ id: string; x: number; y: number } | null>(null)
+  const suppressClick = useRef(false)         // после перетаскивания «клик» по агенту не должен открывать карточку
 
   /* размер экрана → масштаб пикселя */
   useLayoutEffect(() => {
@@ -57,6 +66,9 @@ export default function Ocean() {
   const portrait = vw < vh * 0.85
   const scale = portrait ? clamp(Math.round(vw / 130), 2, 4) : clamp(Math.round(Math.min(vw / 360, vh / 210)), 2, 5)
   const W = Math.max(1, Math.ceil(vw / scale)), H = Math.max(1, Math.ceil(vh / scale))
+  const orient: 'l' | 'p' = portrait ? 'p' : 'l'
+  /** Агента нельзя вынести за экран или под шапку. Координаты целые: сцена пиксельная. */
+  const clampPos = (x: number, y: number) => ({ x: Math.round(clamp(x, 16, W - 16)), y: Math.round(clamp(y, 36, H - 14)) })
 
   /* движок */
   useEffect(() => {
@@ -75,10 +87,97 @@ export default function Ocean() {
     return () => { dead = true; clearInterval(t) }
   }, [])
 
-  const layout = useMemo(
-    () => computeLayout(agents.map(a => ({ id: a.id, real: a.real })), W, H),
-    [agents.map(a => a.id + (a.real ?? '')).join('|'), W, H], // eslint-disable-line react-hooks/exhaustive-deps
-  )
+  const savedPos = positions?.[orient]
+  const layout = useMemo(() => {
+    const base = computeLayout(agents.map(a => ({ id: a.id, real: a.real })), W, H, links)
+    const pos = { ...base.pos }
+    for (const a of agents) {                       // расстановка пользователя важнее автоматической
+      const s = savedPos?.[a.id]
+      if (s && pos[a.id]) pos[a.id] = clampPos(s.x * W, s.y * H)
+    }
+    if (moving && pos[moving.id]) pos[moving.id] = { x: moving.x, y: moving.y }
+    return { ...base, pos }
+  }, [agents.map(a => a.id + (a.real ?? '')).join('|'), W, H, JSON.stringify(links ?? null), JSON.stringify(savedPos ?? null), moving?.id, moving?.x, moving?.y]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** Перетаскивание самого агента: слушатели на window (работает мышью и пальцем). Короткое нажатие остаётся кликом. */
+  const startMove = (id: string, cx: number, cy: number) => {
+    const p0 = layout.pos[id]
+    if (!p0) return
+    const offX = cx / scale - p0.x, offY = cy / scale - p0.y
+    let moved = false
+    const move = (ev: PointerEvent) => {
+      if (!moved && Math.hypot(ev.clientX - cx, ev.clientY - cy) < 6) return
+      moved = true
+      const q = { id, ...clampPos(ev.clientX / scale - offX, ev.clientY / scale - offY) }
+      movingRef.current = q
+      setMoving(q)
+    }
+    const end = () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', end)
+      window.removeEventListener('pointercancel', end)
+      if (!moved) return
+      const q = movingRef.current
+      movingRef.current = null
+      setMoving(null)
+      if (q) moveAgent(orient, id, q.x / W, q.y / H)
+      suppressClick.current = true
+      setTimeout(() => { suppressClick.current = false }, 0)
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', end)
+    window.addEventListener('pointercancel', end)
+  }
+
+  /* ───── редактор связей ───── */
+  useEffect(() => { if (!note) return; const t = setTimeout(() => setNote(null), 2600); return () => clearTimeout(t) }, [note])
+  useEffect(() => { if (!edit) { setDragBoth(null); setPick(null) } }, [edit])
+  const nameOf = (id: string) => splitName(agents.find(a => a.id === id)?.name ?? '').title
+
+  const connect = (from: string, to: string) => {
+    if (from === to) return
+    if (layout.links.some(l => l.from === from && l.to === to)) { setNote('Такая связь уже есть'); return }
+    setLinks([...layout.links, { from, to }])
+    setNote(`Связь: ${nameOf(from)} → ${nameOf(to)}`)
+  }
+  const unlink = (from: string, to: string) => {
+    setLinks(layout.links.filter(l => !(l.from === from && l.to === to)))
+    setNote(`Связь удалена: ${nameOf(from)} → ${nameOf(to)}`)
+  }
+  /** Какой агент под точкой экрана (по области нажатия вокруг спрайта). */
+  const agentAt = (px: number, py: number, skip?: string) =>
+    agents.find(a => {
+      const p = layout.pos[a.id]
+      return p && a.id !== skip && Math.abs(px - p.x * scale) <= 20 * scale && py >= (p.y - 28) * scale && py <= (p.y + 10) * scale
+    })?.id ?? null
+  /** Перетаскивание связи: слушаем window, поэтому работает и мышью, и пальцем, даже если указатель ушёл с кружка. */
+  const startDrag = (from: string, x0: number, y0: number) => {
+    const p0 = layout.pos[from]
+    if (!p0) return
+    setDragBoth({ from, x: x0, y: y0, over: null })
+    const move = (ev: PointerEvent) => setDragBoth({ from, x: ev.clientX, y: ev.clientY, over: agentAt(ev.clientX, ev.clientY, from) })
+    const finish = (ev: PointerEvent) => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', finish)
+      window.removeEventListener('pointercancel', cancel)
+      const target = ev.type === 'pointerup' ? agentAt(ev.clientX, ev.clientY, from) : null
+      const moved = Math.hypot(ev.clientX - p0.x * scale, ev.clientY - (p0.y - PORT_DY) * scale) > 18
+      setDragBoth(null)
+      if (target) { connect(from, target); setPick(null) } else if (!moved && ev.type === 'pointerup') setPick(x => (x === from ? null : from))
+    }
+    const cancel = (ev: PointerEvent) => finish(ev)
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', finish)
+    window.addEventListener('pointercancel', cancel)
+  }
+  const linkMids = useMemo(() => layout.links.map(l => {
+    const A = layout.pos[l.from], B = layout.pos[l.to]
+    if (!A || !B) return null
+    const pts = linkPoints(A, B, layout.w)
+    const m = pts[Math.floor(pts.length / 2)]
+    return { ...l, x: m[0], y: m[1] }
+  }).filter(Boolean) as { from: string; to: string; x: number; y: number }[], [layout])
+  useEffect(() => { if (eng.current) eng.current.hover = drag?.over ?? null }, [drag?.over])
   useEffect(() => {
     if (!vw) return
     eng.current?.resize(W, H)
@@ -112,7 +211,7 @@ export default function Ocean() {
   useEffect(() => { if (eng.current) eng.current.selected = sel }, [sel])
   useEffect(() => { if (eng.current) eng.current.reduced = !settings.animations }, [settings.animations])
   useEffect(() => {
-    const k = (e: KeyboardEvent) => { if (e.key === 'Escape') { setSel(null); setHub(false) } }
+    const k = (e: KeyboardEvent) => { if (e.key === 'Escape') { setSel(null); setHub(false); setEdit(false) } }
     window.addEventListener('keydown', k)
     return () => window.removeEventListener('keydown', k)
   }, [])
@@ -138,10 +237,24 @@ export default function Ocean() {
         const col = HUE_COLOR[a.hue] ?? '#fff'
         return (
           <div key={a.id}>
-            <button aria-label={`${a.name}: ${STATUS_LABEL[a.status]}`} onClick={() => setSel(s => (s === a.id ? null : a.id))}
-              onMouseEnter={() => { if (eng.current) eng.current.hover = a.id }} onMouseLeave={() => { if (eng.current) eng.current.hover = null }}
-              className="absolute cursor-pointer rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-white/70"
-              style={{ left: p.x * scale, top: (p.y - 27) * scale, width: 36 * scale, height: 36 * scale, transform: 'translateX(-50%)' }} />
+            <button aria-label={`${a.name}: ${STATUS_LABEL[a.status]}`} title="Нажмите, чтобы открыть. Потяните, чтобы переставить"
+              onPointerDown={e => { if (e.button === 0) startMove(a.id, e.clientX, e.clientY) }}
+              onClick={() => {
+                if (suppressClick.current) return
+                if (!edit) return setSel(s => (s === a.id ? null : a.id))
+                if (pick && pick !== a.id) { connect(pick, a.id); setPick(null) } else setPick(p => (p === a.id ? null : a.id))
+              }}
+              onMouseEnter={() => { if (eng.current) eng.current.hover = a.id }} onMouseLeave={() => { if (eng.current && !drag) eng.current.hover = null }}
+              className="absolute cursor-grab rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-white/70 active:cursor-grabbing"
+              style={{ left: p.x * scale, top: (p.y - 27) * scale, width: 36 * scale, height: 36 * scale, transform: 'translateX(-50%)', touchAction: 'none' }} />
+            {edit && (
+              <button aria-label={`Потянуть связь от ${a.name}`} title="Потяните к другому агенту"
+                onPointerDown={e => { e.preventDefault(); e.stopPropagation(); startDrag(a.id, e.clientX, e.clientY) }}
+                className={`absolute z-10 grid h-8 w-8 -translate-x-1/2 -translate-y-1/2 cursor-crosshair place-items-center rounded-full border-2 transition ${pick === a.id || drag?.from === a.id ? 'scale-125 border-white bg-white/30' : 'animate-pulse border-cyan-200/80 bg-cyan-300/15 hover:bg-cyan-300/40'}`}
+                style={{ left: p.x * scale, top: (p.y - PORT_DY) * scale, touchAction: 'none' }}>
+                <i className="h-2 w-2 rounded-full bg-white" />
+              </button>
+            )}
             <div className="pointer-events-none absolute text-center" style={{ left: p.x * scale, top: (p.y + 7) * scale, transform: 'translateX(-50%)', width: 150 }}>
               <div className="px-font truncate text-[8px] leading-tight sm:text-[9px]" style={{ color: col, textShadow: '0 0 6px rgba(0,0,0,.9), 1px 1px 0 #0a0830' }}>{title}</div>
               <div className="vt truncate text-[14px] leading-none text-white/80 sm:text-[15px]" style={{ textShadow: '0 0 4px rgba(0,0,0,.95), 1px 1px 0 #0a0830' }}>{sub}</div>
@@ -149,6 +262,21 @@ export default function Ocean() {
           </div>
         )
       })}
+
+      {edit && linkMids.map(m => (
+        <button key={`${m.from}>${m.to}`} onClick={() => unlink(m.from, m.to)} aria-label={`Удалить связь ${nameOf(m.from)} → ${nameOf(m.to)}`} title="Удалить связь"
+          className="absolute z-10 grid h-6 w-6 -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full border border-rose-300/70 bg-[#1a0a3a]/90 text-rose-200 transition hover:scale-125 hover:bg-rose-500 hover:text-white"
+          style={{ left: m.x * scale, top: m.y * scale }}>
+          <X size={13} strokeWidth={3} />
+        </button>
+      ))}
+      {drag && layout.pos[drag.from] && (
+        <svg className="pointer-events-none absolute inset-0 z-10" width={vw} height={vh} aria-hidden>
+          <line x1={layout.pos[drag.from].x * scale} y1={(layout.pos[drag.from].y - PORT_DY) * scale} x2={drag.x} y2={drag.y}
+            stroke={drag.over ? '#7dffe9' : '#ffffff'} strokeWidth={3} strokeDasharray="7 6" strokeLinecap="round" opacity={0.9} />
+          <circle cx={drag.x} cy={drag.y} r={7} fill={drag.over ? '#7dffe9' : '#fff'} opacity={0.9} />
+        </svg>
+      )}
 
       {/* шапка */}
       <div className="pointer-events-none absolute left-3 right-3 top-3 flex items-start justify-between gap-3 sm:left-5 sm:right-5 sm:top-5">
@@ -170,6 +298,10 @@ export default function Ocean() {
               <span className="px-font absolute -right-2 -top-2 grid min-w-5 place-items-center bg-fuchsia-500 px-1 py-1 text-[8px] leading-none text-white shadow-[0_0_10px_rgb(217_70_239/.8)]">{fresh}</span>
             )}
           </button>
+          <button onClick={() => { setSel(null); setEdit(v => !v) }} aria-label="Изменить связи между агентами" aria-pressed={edit} title="Связи между агентами"
+            className={`px-box grid h-10 w-10 place-items-center transition hover:brightness-125 sm:h-11 sm:w-11 ${edit ? 'text-white !bg-fuchsia-600/60' : 'text-cyan-100 hover:text-white'}`}>
+            <Link2 size={19} strokeWidth={2.2} />
+          </button>
           <button onClick={() => { setSel(null); setHub(true) }} aria-label="Настройки" title="Настройки"
             className="px-box grid h-10 w-10 shrink-0 place-items-center text-cyan-100 transition hover:text-white hover:brightness-125 sm:h-11 sm:w-11">
             <Gear size={19} strokeWidth={2.2} />
@@ -177,8 +309,34 @@ export default function Ocean() {
         </div>
       </div>
 
+      {edit && (
+        <div role="region" aria-label="Редактирование связей" className="px-box absolute bottom-4 left-1/2 z-20 flex w-[min(94vw,640px)] -translate-x-1/2 flex-col gap-2 p-3 sm:flex-row sm:items-center sm:gap-4">
+          <p className="vt min-w-0 flex-1 text-[17px] leading-tight text-cyan-50">
+            Потяните кружок над агентом к другому агенту: данные пойдут в эту сторону. Крестик на нити удаляет связь. Самих агентов можно переставлять (потяните за агента) и вне этого режима.
+            <span className="block text-white/50">Схема меняет картину и запуск «всей цепочки». Порядок этапов в run.py от неё не зависит.</span>
+          </p>
+          <div className="flex shrink-0 gap-2">
+            <button onClick={() => { resetScene(); setNote('Расстановка и связи сброшены') }} disabled={!links && !positions}
+              className="flex items-center gap-1.5 border border-white/20 bg-white/[.06] px-3 py-2 text-[13px] text-white transition hover:bg-white/15 disabled:opacity-35">
+              <RotateCcw size={13} />Сбросить
+            </button>
+            <button onClick={() => setEdit(false)} className="flex items-center gap-1.5 border border-cyan-300/50 bg-cyan-300/10 px-3 py-2 text-[13px] text-cyan-50 transition hover:bg-cyan-300/20">
+              <Check size={14} />Готово
+            </button>
+          </div>
+        </div>
+      )}
+      <AnimatePresence>
+        {note && (
+          <motion.div key={note} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} role="status"
+            className="px-box vt pointer-events-none absolute left-1/2 top-20 z-20 -translate-x-1/2 px-4 py-2 text-[18px] leading-tight text-cyan-100">
+            {note}
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* лента событий */}
-      <div className="pointer-events-none absolute bottom-3 left-3 right-3 space-y-0.5 sm:bottom-5 sm:left-5 sm:right-auto sm:w-[460px]" aria-live="polite">
+      <div className={`pointer-events-none absolute bottom-3 left-3 right-3 space-y-0.5 sm:bottom-5 sm:left-5 sm:right-auto sm:w-[460px] ${edit ? "invisible" : ""}`} aria-live="polite">
         {events.slice(0, 4).map((ev, i) => (
           <div key={ev.id} className={`vt flex items-baseline gap-2 text-[15px] leading-tight text-cyan-50 sm:text-[16px] ${i > 1 ? 'hidden sm:flex' : ''}`}
             style={{ opacity: 1 - i * 0.22, textShadow: '0 0 4px rgba(0,0,0,.95), 1px 1px 0 #0a0830' }}>
@@ -258,8 +416,8 @@ function AgentCard({ agent, mood, taskId, anchor, onClose, onToggle, onStopAll, 
   agent: Agent; mood: Mood; taskId?: string
   anchor: { x: number; y: number; vw: number; vh: number }; onClose: () => void; onToggle: () => void; onStopAll: () => void; onOpen: () => void
 }) {
-  const { tasks, agents } = useStore()
-  const chain = groupOf(agents, agent.id).length
+  const { tasks, agents, links } = useStore()
+  const chain = groupOf(agents, agent.id, links).length
   const task = agent.live ? undefined : tasks.find(t => t.id === taskId)
   const { title, role } = splitName(agent.name)
   const col = HUE_COLOR[agent.hue]

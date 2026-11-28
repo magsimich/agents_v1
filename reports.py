@@ -95,6 +95,40 @@ def format_report(item, idea, verdict: dict, data: dict) -> str:
     return format_fit_only(item, idea, verdict, note="Отчёт получился слишком длинным для Telegram")
 
 
+def _plan_text(item, idea, plan, sources, tasks_n, comps_n) -> str:
+    e = html.escape
+    lines = [f"🚀 <b>{e(idea['niche'])}</b>: план запуска (агент 4)", "", f"<b>Суть:</b> {e(plan['headline'])}", "",
+             "<b>Проверка спроса за неделю:</b>"]
+    lines += [f"• {e(v)}" for v in plan["validation"]]
+    lines += ["", f"<b>Что продавать:</b> {e(plan['mvp'])}", "", "<b>План по неделям:</b>"]
+    for n, week in enumerate(plan["weeks"], start=1):
+        lines.append(f"{n}. <b>{e(week['title'])}</b>")
+        lines += [f"   – {e(t)}" for t in week["tasks"][:tasks_n]]
+    lines += ["", f"<b>Цена:</b> {e(plan['pricing'])}", "<b>Где искать клиентов:</b> " + e("; ".join(plan["channels"]))]
+    comps = plan.get("competitors", [])[:comps_n]
+    if comps:
+        lines += ["", "<b>Конкуренты из источников:</b>"]
+        for c in comps:
+            link = _safe_link(sources.get(c["source"], {}).get("url"))
+            tail = f' (<a href="{e(link, quote=True)}">источник</a>)' if link else ""
+            lines.append(f"• {e(c['name'])}: {e(c['note'])}{tail}")
+    lines += ["", f"<b>Продолжать или остановиться:</b> {e(plan['metrics'])}", "<b>Риски:</b> " + e("; ".join(plan["risks"])),
+              f"<b>Бюджет первого месяца:</b> {e(plan['budget'])}", "", _origin_line(item),
+              "<i>Цены и цифры оценочные, проверьте их до трат. Это не финансовый совет.</i>"]
+    return "\n".join(lines)
+
+
+def format_plan(item, idea, data: dict) -> str:
+    """План запуска от агента 4 для Telegram. data - сохранённый launch.dump(): план и источники. Укладывается в лимит."""
+    plan = data["plan"]
+    sources = {s["id"]: s for s in data.get("sources", [])}
+    for tasks_n, comps_n in ((5, 4), (3, 3), (2, 1), (1, 0)):
+        text = _plan_text(item, idea, plan, sources, tasks_n, comps_n)
+        if len(text) <= MAX_LEN:
+            return text
+    return text[: MAX_LEN - 1] + "…"
+
+
 def format_fit_only(item, idea, verdict: dict, note: str = "") -> str:
     """Короткое сообщение с оценкой «подходит ли мне»: если глубокий анализ не удался или не нужен."""
     e = html.escape
