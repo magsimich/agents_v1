@@ -8,3 +8,7 @@ venv/
 .venv/
 
 profile.md
+
+# скиллы и документы пользователя (встроенные примеры лежат в skills_builtin/)
+/skills/
+/documents/

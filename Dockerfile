@@ -6,7 +6,9 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     DB_PATH=/data/seen.db \
     STATUS_OUT=/data/status.json \
-    LOG_FILE=
+    LOG_FILE= \
+    SKILLS_DIR=/data/skills \
+    DOCS_DIR=/data/documents
 
 WORKDIR /app
 
@@ -15,6 +17,7 @@ RUN pip install -r requirements.txt
 
 COPY *.py ./
 COPY agent ./agent
+COPY skills_builtin ./skills_builtin
 
 # /data — единственное место, куда пишет контейнер (база, статус); подключается как том и переживает пересборку
 RUN useradd --create-home --uid 1000 app && mkdir /data && chown app:app /data

@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'framer-motion'
 import AppLayout from './components/layout/AppLayout'
 import Ocean from './pages/Ocean'
 import Cards from './pages/Cards'
+import Skills from './pages/Skills'
 import Overview from './pages/Overview'
 import Agents from './pages/Agents'
 import AgentDetail from './pages/AgentDetail'
@@ -28,6 +29,7 @@ export default function App() {
       {/* Главный экран — океан с агентами. Весь остальной функционал живёт за кнопкой «Настройки». */}
       <Route path="/" element={<Ocean />} />
       <Route path="/cards" element={<Cards />} />
+      <Route path="/skills" element={<Skills />} />
       <Route element={<AppLayout />}>
         <Route path="/overview" element={<Page key="o"><Overview /></Page>} />
         <Route path="/agents" element={<Page key="a"><Agents /></Page>} />

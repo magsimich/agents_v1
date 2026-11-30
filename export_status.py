@@ -64,6 +64,25 @@ def build_status(db_path: str = DEFAULT_DB) -> dict:
             "SELECT value, COUNT(*) AS n FROM feedback WHERE id IN "
             "(SELECT MAX(id) FROM feedback GROUP BY idea_id) GROUP BY value")}
 
+        skills_out = []
+        try:
+            import skills as skills_mod
+            stats = {r["skill"]: r for r in db.execute(
+                "SELECT skill, COUNT(*) AS runs, SUM(status = 'running') AS running, SUM(status = 'queued') AS queued, "
+                "MAX(finished_at) AS last_finished FROM skill_runs GROUP BY skill")}
+            docs = {r["skill"]: r["n"] for r in db.execute("SELECT skill, COUNT(*) AS n FROM documents GROUP BY skill")}
+            flags = {r["key"][len("skill_enabled:"):]: r["value"] for r in db.execute(
+                "SELECT key, value FROM meta WHERE key LIKE 'skill_enabled:%'")}
+            for s in skills_mod.load_all().values():
+                st = stats.get(s.name)
+                enabled = (flags[s.name] == "1") if s.name in flags else s.enabled
+                skills_out.append({"name": s.name, "title": s.title, "enabled": enabled, "trigger": s.trigger, "after": s.after,
+                                   "running": bool(st and st["running"]), "queued": int(st["queued"] or 0) if st else 0,
+                                   "runs": int(st["runs"]) if st else 0, "docs": docs.get(s.name, 0),
+                                   "last_age_sec": _age(st["last_finished"]) if st else None})
+        except Exception:  # noqa: BLE001 - старая база без таблиц скиллов или нет папки: панель просто не покажет скиллы
+            skills_out = []
+
         recent = [{
             "id": r["id"], "niche": r["niche"] or "", "status": r["status"],
             "credibility": r["credibility"], "fit": r["fit"], "source": r["source"] or "",
@@ -99,7 +118,7 @@ def build_status(db_path: str = DEFAULT_DB) -> dict:
               last_sent, counts.get("report_ready", 0), counts.get("reported", 0)),
     ]
     return {"version": 1, "generated_at": now, "live": True, "agents": agents, "counts": counts,
-            "items_total": items_total, "feedback": fb, "recent": recent, "sources": sources}
+            "skills": skills_out, "items_total": items_total, "feedback": fb, "recent": recent, "sources": sources}
 
 
 def write_status(db_path: str = DEFAULT_DB, out_path: str = DEFAULT_OUT) -> dict:

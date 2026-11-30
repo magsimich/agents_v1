@@ -34,6 +34,7 @@ import launch
 import llm
 import notify
 import reports
+import skills
 import tgapi
 import userprofile
 from storage import Storage
@@ -78,7 +79,7 @@ class Runner:
 
     def tick(self) -> TickResult:
         res = TickResult()
-        self.process_swipes()              # идеи, смахнутые влево на сайте, не ждут конца сбора и анализа
+        self.process_background()          # идеи, смахнутые влево, и скиллы не ждут конца сбора и анализа
         # Hacker News - в каждом цикле, медленные источники (dev.to, RSS/Reddit) - реже
         use_rss = self.tick_no % config.RSS_EVERY_N_TICKS == 0
         self.tick_no += 1
@@ -108,10 +109,22 @@ class Runner:
             self._poll(0)                  # принять уже нажатые кнопки и команды, не дожидаясь паузы между циклами
         except Exception as exc:  # noqa: BLE001
             log.error("приём ответов из Telegram не удался: %s", type(exc).__name__)
-        self.process_swipes()
+        self.process_background()
         return res
 
     # --- Агент 4: идеи, смахнутые влево на сайте -------------------------------------------------
+
+    def process_background(self):
+        """Фоновая работа между шагами: план запуска (агент 4) и скиллы пользователя. Сбой одного не мешает другому."""
+        for job in (self.process_swipes, self.process_skills):
+            try:
+                job()
+            except Exception as exc:  # noqa: BLE001
+                log.error("%s: %s", job.__name__, redact(f"{type(exc).__name__}: {exc}")[:200])
+
+    def process_skills(self, limit: int = 1) -> int:
+        """Скиллы: запуски по расписанию, по готовому отчёту и вручную с сайта. Документы появляются на сайте и в папке."""
+        return skills.process_runs(self.session, self.storage, ask=self.ask, limit=limit)
 
     def process_swipes(self, limit: int = 1) -> int:
         """Делает глубокий план запуска для идей, которые смахнули влево. Результат уходит в стопку «Анализ» на сайте.
@@ -184,10 +197,7 @@ class Runner:
             left = end - time.monotonic()
             if left <= 0:
                 return
-            try:
-                self.process_swipes()
-            except Exception as exc:  # noqa: BLE001
-                log.error("планы запуска: %s", type(exc).__name__)
+            self.process_background()
             left = end - time.monotonic()
             if left <= 0:
                 return
@@ -321,6 +331,10 @@ class Runner:
             self.storage.update_idea(row["id"], status="reported")
             res.reports += 1
             log.info("Агент 3: отчёт по идее «%s» отправлен", row["niche"])
+            try:
+                skills.enqueue_after_report(self.storage, skills.load_all(), item, row)
+            except Exception as exc:  # noqa: BLE001 - скиллы не должны ломать доставку отчётов
+                log.error("скиллы после отчёта: %s", type(exc).__name__)
         else:
             self._idea_failed(row, "failed")
 
@@ -404,6 +418,8 @@ def main(argv=None):
     profile_text = userprofile.load()
     storage = Storage(str(db_path))
     storage.requeue_stale_deep()
+    storage.requeue_stale_skill_runs()
+    skills.seed_builtin()
     if args.reanalyze:
         log.info("Повторный анализ: возвращено в очередь материалов %d (за %g ч)",
                  storage.requeue_recent(args.reanalyze), args.reanalyze)

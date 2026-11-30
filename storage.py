@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
@@ -42,6 +43,22 @@ class Storage:
                 idea_id INTEGER NOT NULL,
                 value TEXT NOT NULL,               -- up | down | work | miss
                 created_at TEXT NOT NULL
+            )"""
+        )
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS skill_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                skill TEXT NOT NULL, trigger TEXT NOT NULL, input TEXT,
+                status TEXT NOT NULL DEFAULT 'queued',   -- queued | running | done | failed
+                summary TEXT, error TEXT, log TEXT,
+                created_at TEXT, started_at TEXT, finished_at TEXT
+            )"""
+        )
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS documents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                skill TEXT NOT NULL, run_id INTEGER, title TEXT NOT NULL, markdown TEXT NOT NULL,
+                path TEXT, created_at TEXT NOT NULL
             )"""
         )
         # Колонки стопки карточек на сайте (в старых базах их нет: добавляем на лету)
@@ -281,3 +298,86 @@ class Storage:
         cur = self.db.execute("UPDATE ideas SET swipe = 'deep' WHERE swipe = 'deep_running'")
         self.db.commit()
         return cur.rowcount
+
+    # --- Скиллы: очередь запусков и созданные документы -------------------------------------------------
+
+    def enqueue_skill_run(self, skill: str, trigger: str, task: str = "") -> int:
+        cur = self.db.execute(
+            "INSERT INTO skill_runs (skill, trigger, input, status, created_at) VALUES (?, ?, ?, 'queued', ?)",
+            (skill, trigger, task, datetime.now(timezone.utc).isoformat()))
+        self.db.commit()
+        return cur.lastrowid
+
+    def has_open_skill_run(self, skill: str) -> bool:
+        return self.db.execute(
+            "SELECT 1 FROM skill_runs WHERE skill = ? AND status IN ('queued', 'running') LIMIT 1", (skill,)).fetchone() is not None
+
+    def last_skill_run_at(self, skill: str):
+        r = self.db.execute("SELECT MAX(created_at) FROM skill_runs WHERE skill = ?", (skill,)).fetchone()
+        return r[0] if r else None
+
+    def claim_skill_run(self):
+        row = self.db.execute("SELECT * FROM skill_runs WHERE status = 'queued' ORDER BY id LIMIT 1").fetchone()
+        if row is None:
+            return None
+        cur = self.db.execute("UPDATE skill_runs SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'",
+                              (datetime.now(timezone.utc).isoformat(), row["id"]))
+        self.db.commit()
+        return dict(row) if cur.rowcount else None
+
+    def finish_skill_run(self, run_id: int, status: str, summary: str, error: str, log: list):
+        self.db.execute("UPDATE skill_runs SET status = ?, summary = ?, error = ?, log = ?, finished_at = ? WHERE id = ?",
+                        (status, summary, error, json.dumps(log, ensure_ascii=False), datetime.now(timezone.utc).isoformat(), run_id))
+        self.db.commit()
+
+    def requeue_stale_skill_runs(self) -> int:
+        """После падения агента запуски «в работе» возвращаются в очередь."""
+        cur = self.db.execute("UPDATE skill_runs SET status = 'queued' WHERE status = 'running'")
+        self.db.commit()
+        return cur.rowcount
+
+    def skill_runs(self, skill: str | None = None, limit: int = 20) -> list:
+        sql, args = "SELECT * FROM skill_runs", []
+        if skill:
+            sql, args = sql + " WHERE skill = ?", [skill]
+        rows = self.db.execute(sql + " ORDER BY id DESC LIMIT ?", [*args, limit]).fetchall()
+        return [dict(r) for r in rows]
+
+    def skill_stats(self) -> dict:
+        """По каждому скиллу: сколько запусков, идёт ли сейчас, когда был последний, сколько документов."""
+        out = {}
+        for r in self.db.execute(
+            "SELECT skill, COUNT(*) AS runs, SUM(status = 'done') AS done, SUM(status = 'failed') AS failed, "
+            "SUM(status IN ('queued', 'running')) AS open, SUM(status = 'running') AS running, MAX(finished_at) AS last_finished "
+            "FROM skill_runs GROUP BY skill"):
+            out[r["skill"]] = {k: (r[k] or 0) if k not in ("skill", "last_finished") else r[k] for k in r.keys()}
+        for r in self.db.execute("SELECT skill, COUNT(*) AS n FROM documents GROUP BY skill"):
+            out.setdefault(r["skill"], {"runs": 0, "done": 0, "failed": 0, "open": 0, "running": 0, "last_finished": None})["docs"] = r["n"]
+        return out
+
+    def add_document(self, skill: str, run_id: int, title: str, markdown: str, path: str) -> int:
+        cur = self.db.execute(
+            "INSERT INTO documents (skill, run_id, title, markdown, path, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (skill, run_id, title, markdown, path, datetime.now(timezone.utc).isoformat()))
+        self.db.commit()
+        return cur.lastrowid
+
+    def documents(self, skill: str | None = None, limit: int = 50) -> list:
+        sql, args = "SELECT id, skill, run_id, title, path, created_at, substr(markdown, 1, 240) AS preview FROM documents", []
+        if skill:
+            sql, args = sql + " WHERE skill = ?", [skill]
+        return [dict(r) for r in self.db.execute(sql + " ORDER BY id DESC LIMIT ?", [*args, limit]).fetchall()]
+
+    def document(self, doc_id: int):
+        r = self.db.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        return dict(r) if r else None
+
+    def delete_document(self, doc_id: int):
+        """Возвращает путь удалённого документа (чтобы убрать и файл) или None, если такого нет."""
+        r = self.db.execute("SELECT path FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        if r is None:
+            return None
+        self.db.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+        self.db.commit()
+        return r["path"] or ""
+

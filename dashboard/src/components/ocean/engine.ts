@@ -18,7 +18,7 @@ export interface Layout {
 const PIPE = PIPE_KEYS
 const KNOWN = KNOWN_LINKS
 
-export function computeLayout(list: { id: string; real?: string }[], w: number, h: number, custom?: SceneLink[] | null): Layout {
+export function computeLayout(list: { id: string; real?: string; skill?: boolean; after?: string }[], w: number, h: number, custom?: SceneLink[] | null): Layout {
   const portrait = w < h * 0.85
   const pipe = PIPE.map(k => list.find(a => a.real === k)).filter(Boolean) as { id: string; real?: string }[]
   const chain = pipe.length >= 2 ? pipe : list
@@ -57,6 +57,11 @@ export function computeLayout(list: { id: string; real?: string }[], w: number, 
   const links: SceneLink[] = []
   for (let i = 0; i + 1 < chain.length; i++) links.push({ from: chain[i].id, to: chain[i + 1].id })
   for (const a of extras) {
+    if (a.skill) {                       // скилл пользователя: нить идёт от агента, после которого он запускается (если указан)
+      const src = a.after ? pipe.find(p => p.real === a.after) : undefined
+      if (src) links.push({ from: src.id, to: a.id })
+      continue
+    }
     const k = KNOWN[a.id]
     if (k && pos[k[0]] && pos[k[1]]) { links.push({ from: k[0], to: k[1] }); continue }
     let best = chain[0], bd = Infinity

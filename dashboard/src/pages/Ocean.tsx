@@ -2,13 +2,14 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
-  Activity, BarChart3, Bot, Check, ChevronRight, Layers, LayoutGrid, Link2, ListChecks, Play, Plus, RotateCcw, Settings as Gear, Square, Users, X,
+  Activity, BarChart3, Bot, Check, ChevronRight, Layers, LayoutGrid, Link2, ListChecks, Play, Plus, RotateCcw, Settings as Gear, Sparkles, Square, Users, X,
 } from 'lucide-react'
 import { useStore } from '../store/store'
 import { computeLayout, linkPoints, OceanEngine, PORT_DY, type Mood, type SceneAgent } from '../components/ocean/engine'
 import { HUE_COLOR } from '../components/ocean/sprites'
 import { groupOf } from '../lib/pipeline'
 import { getSummary } from '../lib/cardsApi'
+import { skillAction } from '../lib/skillsApi'
 import { ago, STATUS_LABEL } from '../lib/utils'
 import type { Agent } from '../types'
 
@@ -21,6 +22,7 @@ const splitName = (n: string) => {
 }
 
 const HUB: { to: string; icon: typeof Bot; title: string; desc: string }[] = [
+  { to: '/skills', icon: Sparkles, title: 'Скиллы', desc: 'Свои умения агентов: читают сайты и API, создают документы' },
   { to: '/cards', icon: Layers, title: 'Хранилище идей', desc: 'Карточки из Telegram: свайп влево — глубокий анализ, вправо — архив' },
   { to: '/overview', icon: LayoutGrid, title: 'Обзор', desc: 'Метрики, график активности, лента событий' },
   { to: '/agents', icon: Bot, title: 'Агенты', desc: 'Список, поиск, запуск и остановка, импорт' },
@@ -89,7 +91,7 @@ export default function Ocean() {
 
   const savedPos = positions?.[orient]
   const layout = useMemo(() => {
-    const base = computeLayout(agents.map(a => ({ id: a.id, real: a.real })), W, H, links)
+    const base = computeLayout(agents.map(a => ({ id: a.id, real: a.real, skill: !!a.real?.startsWith('skill:'), after: a.skillAfter })), W, H, links)
     const pos = { ...base.pos }
     for (const a of agents) {                       // расстановка пользователя важнее автоматической
       const s = savedPos?.[a.id]
@@ -97,7 +99,7 @@ export default function Ocean() {
     }
     if (moving && pos[moving.id]) pos[moving.id] = { x: moving.x, y: moving.y }
     return { ...base, pos }
-  }, [agents.map(a => a.id + (a.real ?? '')).join('|'), W, H, JSON.stringify(links ?? null), JSON.stringify(savedPos ?? null), moving?.id, moving?.x, moving?.y]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [agents.map(a => a.id + (a.real ?? '') + (a.skillAfter ?? '')).join('|'), W, H, JSON.stringify(links ?? null), JSON.stringify(savedPos ?? null), moving?.id, moving?.x, moving?.y]) // eslint-disable-line react-hooks/exhaustive-deps
 
   /** Перетаскивание самого агента: слушатели на window (работает мышью и пальцем). Короткое нажатие остаётся кликом. */
   const startMove = (id: string, cx: number, cy: number) => {
@@ -353,9 +355,16 @@ export default function Ocean() {
           <AgentCard key={selAgent.id} agent={selAgent} mood={moods[selAgent.id]} taskId={taskOf[selAgent.id]}
             anchor={{ x: layout.pos[selAgent.id].x * scale, y: layout.pos[selAgent.id].y * scale, vw, vh }}
             onClose={() => setSel(null)}
-            onToggle={() => (selAgent.status === 'running' ? stopAgent(selAgent.id) : startAgent(selAgent.id))}
+            skill={selAgent.real?.startsWith('skill:') ?? false}
+            onToggle={() => {
+              if (selAgent.real?.startsWith('skill:')) {
+                skillAction(selAgent.real.slice(6), 'run').then(() => setNote('Запуск скилла поставлен в очередь')).catch(() => setNote('Не удалось запустить скилл'))
+                return
+              }
+              return selAgent.status === 'running' ? stopAgent(selAgent.id) : startAgent(selAgent.id)
+            }}
             onStopAll={() => stopAgent(selAgent.id, true)}
-            onOpen={() => nav(`/agents/${selAgent.id}`)} />
+            onOpen={() => nav(selAgent.real?.startsWith('skill:') ? '/skills' : `/agents/${selAgent.id}`)} />
         )}
       </AnimatePresence>
 
@@ -412,8 +421,8 @@ export default function Ocean() {
 }
 
 /* ───────── карточка выбранного агента ───────── */
-function AgentCard({ agent, mood, taskId, anchor, onClose, onToggle, onStopAll, onOpen }: {
-  agent: Agent; mood: Mood; taskId?: string
+function AgentCard({ agent, mood, taskId, skill, anchor, onClose, onToggle, onStopAll, onOpen }: {
+  agent: Agent; mood: Mood; taskId?: string; skill?: boolean
   anchor: { x: number; y: number; vw: number; vh: number }; onClose: () => void; onToggle: () => void; onStopAll: () => void; onOpen: () => void
 }) {
   const { tasks, agents, links } = useStore()
@@ -451,7 +460,7 @@ function AgentCard({ agent, mood, taskId, anchor, onClose, onToggle, onStopAll, 
         </div>
       </div>
 
-      {chain > 1 && (
+      {chain > 1 && !skill && (
         <p className="vt mt-2.5 text-[15px] leading-tight text-cyan-100/60">
           {agent.status === 'running'
             ? <>Работает в цепочке из {chain} агентов. <button onClick={onStopAll} className="text-cyan-200 underline decoration-dotted hover:text-white">Остановить всю цепочку</button></>
@@ -460,11 +469,12 @@ function AgentCard({ agent, mood, taskId, anchor, onClose, onToggle, onStopAll, 
       )}
       <div className="mt-3 flex gap-2">
         <button onClick={onToggle} className="flex flex-1 items-center justify-center gap-1.5 border border-white/20 bg-white/[.06] py-2 text-[13px] text-white transition hover:bg-white/15">
-          {agent.status === 'running' ? <><Square size={13} />Остановить</>
+          {skill ? <><Play size={13} />Запустить сейчас</>
+            : agent.status === 'running' ? <><Square size={13} />Остановить</>
             : <><Play size={13} />{chain > 1 ? `Запустить все (${chain})` : 'Запустить'}</>}
         </button>
         <button onClick={onOpen} className="flex flex-1 items-center justify-center gap-1.5 border border-cyan-300/50 bg-cyan-300/10 py-2 text-[13px] text-cyan-50 transition hover:bg-cyan-300/20">
-          Подробнее<ChevronRight size={13} />
+          {skill ? 'Скиллы' : 'Подробнее'}<ChevronRight size={13} />
         </button>
       </div>
     </motion.div>

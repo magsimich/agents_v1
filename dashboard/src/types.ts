@@ -30,6 +30,8 @@ export interface Agent {
   /** Реальный агент пайплайна income-agent: числа приходят из status.json */
   real?: string
   live?: boolean
+  /** Для агента-скилла: от какого агента цепочки идёт нить (collector | analyst | fit | researcher | courier) */
+  skillAfter?: string
   backlog?: number
 }
 

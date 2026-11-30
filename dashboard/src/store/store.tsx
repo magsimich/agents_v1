@@ -3,7 +3,7 @@ import type {
   ActivityEvent, Agent, AppNotification, AppState, EventType, LiveStatus, LogLevel, Priority, Settings, Task,
 } from '../types'
 import { defaultSettings, makeInitialState } from '../data/seed'
-import { rng, uid } from '../lib/utils'
+import { hash, rng, uid } from '../lib/utils'
 import { groupOf } from '../lib/pipeline'
 
 const KEY = 'nexus.v1'
@@ -16,7 +16,7 @@ function load(): AppState {
     if (raw) {
       const s = JSON.parse(raw) as AppState
       if (s && Array.isArray(s.agents) && Array.isArray(s.tasks)) {
-        return { ...s, settings: { ...defaultSettings, ...s.settings }, live: null }
+        return dropSkillAgents({ ...s, settings: { ...defaultSettings, ...s.settings }, live: null })
       }
     }
   } catch { /* повреждённые данные — начинаем заново */ }
@@ -116,13 +116,33 @@ function tick(prev: AppState): AppState {
   return s
 }
 
+/* ───────────── скиллы пользователя как агенты на сцене ───────────── */
+const isSkill = (a: Agent) => !!a.real?.startsWith('skill:')
+const dropSkillAgents = (s: AppState): AppState => (s.agents.some(isSkill) ? { ...s, agents: s.agents.filter(a => !isSkill(a)) } : s)
+const SKILL_HUES: Agent['hue'][] = ['rose', 'cyan', 'amber', 'emerald', 'violet', 'blue']
+
+function skillToAgent(sk: any, prev?: Agent): Agent {
+  const now = Date.now()
+  const trigger = sk.trigger === 'interval' ? 'по расписанию' : sk.trigger === 'after_report' ? 'после отчёта' : 'вручную'
+  const base: Agent = prev ?? {
+    id: `s-${sk.name}`, name: '', description: '', model: 'скилл', status: 'idle', icon: 'sparkles',
+    hue: SKILL_HUES[hash(String(sk.name)) % SKILL_HUES.length], cpu: 0, mem: 0, tasksCompleted: 0, tokens: 0, successRate: 100, avgMs: 0,
+    lastActive: now, createdAt: now, systemPrompt: '', temperature: 0.2, maxTokens: 0, tools: [], memory: 'none', autonomy: 'autonomous', instructions: '',
+  }
+  return {
+    ...base, id: `s-${sk.name}`, real: `skill:${sk.name}`, name: String(sk.title ?? sk.name), description: `Скилл · ${trigger}`, live: true,
+    status: sk.running ? 'running' : sk.enabled ? 'idle' : 'offline', tasksCompleted: sk.runs ?? 0, backlog: sk.queued ?? 0,
+    lastActive: sk.last_age_sec != null ? now - sk.last_age_sec * 1000 : base.lastActive, skillAfter: sk.after || '',
+  }
+}
+
 /* ───────────── реальные данные: status.json из export_status.py ───────────── */
 function applyLive(prev: AppState, raw: any): AppState {
-  if (!raw || !raw.live || !Array.isArray(raw.agents)) return { ...prev, live: null }
+  if (!raw || !raw.live || !Array.isArray(raw.agents)) return dropSkillAgents({ ...prev, live: null })
   const now = Date.now()
   // снимок старше минуты — экспортёр не запущен, это не «живые» данные
   const gen = Date.parse(raw.generated_at)
-  if (Number.isFinite(gen) && now - gen > 60_000) return { ...prev, live: null, agents: prev.agents.map(a => (a.live ? { ...a, live: false } : a)) }
+  if (Number.isFinite(gen) && now - gen > 60_000) return dropSkillAgents({ ...prev, live: null, agents: prev.agents.map(a => (a.live ? { ...a, live: false } : a)) })
   const live: LiveStatus = {
     ok: true, at: now, counts: raw.counts ?? {}, feedback: raw.feedback ?? {}, itemsTotal: raw.items_total ?? 0,
     recent: raw.recent ?? [], sources: raw.sources ?? [],
@@ -145,7 +165,10 @@ function applyLive(prev: AppState, raw: any): AppState {
     if (a.status !== 'paused') next.status = src.active ? 'running' : a.real === 'courier' ? 'online' : 'idle'
     return next
   })
-  return { ...s, agents, live }
+  // скиллы: добавляем новые, обновляем известные, убираем удалённые
+  const known = new Map(agents.filter(isSkill).map(a => [a.real!, a]))
+  const skillAgents = (Array.isArray(raw.skills) ? raw.skills : []).map((sk: any) => skillToAgent(sk, known.get(`skill:${sk.name}`)))
+  return { ...s, agents: [...agents.filter(a => !isSkill(a)), ...skillAgents], live }
 }
 
 /* ───────────── контекст ───────────── */
@@ -219,7 +242,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const raw = await res.json()
         if (!dead) setState(s => applyLive(s, raw))
       } catch {
-        if (!dead) setState(s => (s.live ? { ...s, live: null, agents: s.agents.map(a => ({ ...a, live: false })) } : s))
+        if (!dead) setState(s => (s.live ? dropSkillAgents({ ...s, live: null, agents: s.agents.map(a => ({ ...a, live: false })) }) : s))
       }
     }
     pull()

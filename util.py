@@ -93,7 +93,16 @@ def is_public_http_url(url: str) -> bool:
             addresses = [ipaddress.ip_address(i[4][0]) for i in infos]
     except (ValueError, OSError):
         return False
-    return bool(addresses) and all(a.is_global for a in addresses)
+    return bool(addresses) and all(a.is_global or _is_fake_ip(a) for a in addresses)
+
+
+# VPN/прокси-клиенты (Clash, Surge и подобные) в режиме «fake-IP» отдают на любое имя адрес из 198.18.0.0/15, а настоящий
+# запрос уходит через прокси. Для таких компьютеров есть опция ALLOW_FAKE_IP=1 в .env; по умолчанию выключена.
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_fake_ip(addr) -> bool:
+    return os.environ.get("ALLOW_FAKE_IP", "").strip().lower() in ("1", "true", "yes") and addr in _FAKE_IP_NET
 
 
 def safe_get(session, url: str, timeout: float = 20, max_redirects: int = 3):

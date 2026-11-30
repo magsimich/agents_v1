@@ -21,13 +21,17 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import config
+import skills
 from storage import Storage
 
 log = logging.getLogger("api")
 BASE_DIR = Path(__file__).resolve().parent
 MAX_BODY = 4096
+MAX_SKILL_BODY = 80_000          # загрузка скилла: до 20 000 символов, в UTF-8 это больше байт
 
 _CARD_ROUTE = re.compile(r"^/api/cards/(\d+)(?:/(action))?$")
+_SKILL_ROUTE = re.compile(r"^/api/skills/([a-z0-9][a-z0-9-]{1,39})(?:/(action))?$")
+_DOC_ROUTE = re.compile(r"^/api/documents/(\d+)(?:/(action))?$")
 
 
 def _json(text):
@@ -82,6 +86,41 @@ def card_json(row: dict, feedback: dict | None = None) -> dict:
     }
 
 
+def skill_json(s: "skills.Skill", db: Storage, stats: dict, detail: bool = False) -> dict:
+    st = stats.get(s.name, {})
+    runs = db.skill_runs(s.name, 10 if detail else 1)
+    last = runs[0] if runs else None
+    out = {
+        "name": s.name, "title": s.title, "description": s.description, "tools": list(s.tools), "hosts": list(s.hosts),
+        "trigger": s.trigger, "every_minutes": s.every_minutes, "after": s.after, "max_steps": s.max_steps,
+        "enabled": skills.is_enabled(db, s),
+        "stats": {"runs": st.get("runs", 0), "done": st.get("done", 0), "failed": st.get("failed", 0), "open": st.get("open", 0),
+                  "running": st.get("running", 0), "docs": st.get("docs", 0), "last_finished": st.get("last_finished")},
+        "last_run": ({k: last.get(k) for k in ("id", "status", "trigger", "summary", "error", "created_at", "started_at", "finished_at")}
+                     if last else None),
+    }
+    if detail:
+        out["body"] = s.body
+        out["raw"] = s.raw
+        out["runs"] = [{**{k: r.get(k) for k in ("id", "status", "trigger", "summary", "error", "created_at", "started_at", "finished_at")},
+                        "log": _json(r.get("log")) or []} for r in runs]
+    return out
+
+
+def _remove_doc_file(rel: str):
+    """Удаляет файл документа, только если он лежит внутри папки документов."""
+    if not rel:
+        return
+    root = skills.docs_dir().resolve()
+    p = (root / rel).resolve()
+    if root in p.parents and p.is_file():
+        p.unlink()
+        try:
+            p.parent.rmdir()           # пустую папку скилла убираем
+        except OSError:
+            pass
+
+
 class Api:
     """Логика маршрутов без сети: route() возвращает (код ответа, объект для JSON)."""
 
@@ -123,9 +162,68 @@ class Api:
                     except LookupError as exc:
                         return 409, {"error": str(exc)}
                     return 200, {"id": idea_id, "state": state}
-            return 404, {"error": "не найдено"}
+            return self._skills_and_docs(db, method, path, query, body)
         finally:
             db.close()
+
+
+def _skills_and_docs(self, db: Storage, method: str, path: str, query: dict, body: dict | None):
+    if path == "/api/skills" and method == "GET":
+        stats = db.skill_stats()
+        return 200, {"skills": [skill_json(s, db, stats) for s in skills.load_all().values()],
+                     "limits": {"max_chars": skills.MAX_SKILL_CHARS, "tools": list(skills.ALL_TOOLS)}}
+    if path == "/api/skills" and method == "POST":
+        text = (body or {}).get("content")
+        if not isinstance(text, str):
+            return 400, {"error": "нужно поле content с текстом SKILL.md"}
+        try:
+            s = skills.install(text)
+        except skills.SkillError as exc:
+            return 400, {"error": str(exc)}
+        return 200, skill_json(s, db, db.skill_stats(), detail=True)
+    m = _SKILL_ROUTE.match(path)
+    if m:
+        name = m.group(1)
+        loaded = skills.load_all()
+        s = loaded.get(name)
+        if method == "GET" and not m.group(2):
+            return (200, skill_json(s, db, db.skill_stats(), detail=True)) if s else (404, {"error": "скилла нет"})
+        if method == "POST" and m.group(2) == "action":
+            action = (body or {}).get("action")
+            if s is None:
+                return 404, {"error": "скилла нет"}
+            if action in ("enable", "disable"):
+                skills.set_enabled(db, name, action == "enable")
+                return 200, {"name": name, "enabled": action == "enable"}
+            if action == "run":
+                if db.has_open_skill_run(name):
+                    return 409, {"error": "запуск уже в очереди или идёт"}
+                task = (body or {}).get("input")
+                task = task[:1500] if isinstance(task, str) else ""
+                return 200, {"name": name, "run_id": db.enqueue_skill_run(name, "manual", task)}
+            if action == "delete":
+                skills.remove(name)
+                return 200, {"name": name, "deleted": True}
+            return 400, {"error": "action: enable | disable | run | delete"}
+    if path == "/api/documents" and method == "GET":
+        skill = (query.get("skill") or [None])[0]
+        return 200, {"documents": db.documents(skill, 100)}
+    m = _DOC_ROUTE.match(path)
+    if m:
+        doc_id = int(m.group(1))
+        if method == "GET" and not m.group(2):
+            doc = db.document(doc_id)
+            return (200, {k: doc[k] for k in ("id", "skill", "run_id", "title", "markdown", "path", "created_at")}) if doc else (404, {"error": "документа нет"})
+        if method == "POST" and m.group(2) == "action" and (body or {}).get("action") == "delete":
+            rel = db.delete_document(doc_id)
+            if rel is None:
+                return 404, {"error": "документа нет"}
+            _remove_doc_file(rel)
+            return 200, {"id": doc_id, "deleted": True}
+    return 404, {"error": "не найдено"}
+
+
+Api._skills_and_docs = _skills_and_docs
 
 
 def make_handler(api: Api):
@@ -161,7 +259,7 @@ def make_handler(api: Api):
                     n = int(self.headers.get("Content-Length") or 0)
                 except ValueError:
                     n = -1
-                if n < 0 or n > MAX_BODY:
+                if n < 0 or n > (MAX_SKILL_BODY if url.path == "/api/skills" else MAX_BODY):
                     return self._send(413, {"error": "слишком большой запрос"})
                 raw = self.rfile.read(n) if n else b""
                 if not self._same_origin():
@@ -202,6 +300,7 @@ def main() -> int:
     host = os.getenv("API_HOST", "127.0.0.1")
     port = int(os.getenv("API_PORT", "8000"))
     Storage(str(db_path)).close()                       # создаёт таблицы, если базы ещё нет
+    skills.seed_builtin()                               # встроенные примеры скиллов
     server = ThreadingHTTPServer((host, port), make_handler(Api(str(db_path))))
     log.info("слушаю http://%s:%d, база %s", host, port, db_path)
     try:
