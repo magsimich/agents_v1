@@ -100,6 +100,9 @@ export interface Settings {
 
 export interface LiveStatus {
   ok: boolean
+  /** Подаёт ли run.py сигнал «жив» (последний не старше 15 минут). undefined у старого status.json */
+  alive?: boolean
+  heartbeatAge?: number | null
   at: number
   counts: Record<string, number>
   feedback: Record<string, number>

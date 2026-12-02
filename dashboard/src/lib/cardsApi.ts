@@ -43,6 +43,7 @@ export async function call<T>(path: string, init?: RequestInit): Promise<T> {
   }
   let body: any = null
   try { body = await res.json() } catch { /* не JSON: например, страница nginx при выключенном API */ }
+  if (res.status === 401 && body?.login) window.dispatchEvent(new Event('nexus-auth-required'))
   if (!res.ok) throw new ApiError(res.status, body?.error ?? `Ошибка ${res.status}`)
   if (body === null) throw new ApiError(0, 'Сервер карточек вернул не JSON: он не запущен?')
   return body as T

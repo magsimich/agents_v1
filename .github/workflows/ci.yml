@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Тесты
+        run: python -m pytest -q
+      - name: Поиск секретов в репозитории
+        run: python secret_scan.py
+      - name: Известные уязвимости в Python-зависимостях
+        run: pip install pip-audit && pip-audit -r requirements.txt
+
+  dashboard:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - run: npm ci
+      - name: Типы и сборка
+        run: npm run build
+      - name: Известные уязвимости в зависимостях сайта
+        run: npm audit --omit=dev --audit-level=high
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Проверка compose-файла
+        run: ACCESS_PASSWORD=ci-check-password docker compose config --quiet
+      - name: Сборка образов
+        run: ACCESS_PASSWORD=ci-check-password docker compose build

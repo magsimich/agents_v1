@@ -16,6 +16,13 @@ def _only_loopback(real, host_of):
 
 
 @pytest.fixture(autouse=True)
+def no_backups_by_default(monkeypatch):
+    """Тесты цикла не должны класть резервные копии рядом с кодом; нужные тесты включают их сами."""
+    import config
+    monkeypatch.setattr(config, "BACKUP_EVERY_HOURS", 0)
+
+
+@pytest.fixture(autouse=True)
 def no_network_no_secrets(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect",
                         _only_loopback(socket.socket.connect, lambda self, addr, *a, **k: addr[0] if isinstance(addr, tuple) else None))

@@ -12,6 +12,7 @@ class Storage:
     """SQLite-хранилище: помнит, что уже видели и что уже отправили."""
 
     def __init__(self, path: str = "seen.db"):
+        self.path = path
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.execute(
@@ -59,6 +60,13 @@ class Storage:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 skill TEXT NOT NULL, run_id INTEGER, title TEXT NOT NULL, markdown TEXT NOT NULL,
                 path TEXT, created_at TEXT NOT NULL
+            )"""
+        )
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS llm_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL, provider TEXT, model TEXT, label TEXT,
+                input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER, est INTEGER DEFAULT 0
             )"""
         )
         # Колонки стопки карточек на сайте (в старых базах их нет: добавляем на лету)
@@ -380,4 +388,14 @@ class Storage:
         self.db.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
         self.db.commit()
         return r["path"] or ""
+
+    # --- Учёт расходов нейронки ---------------------------------------------------------------------
+
+    def add_usage(self, rec: dict):
+        self.db.execute(
+            "INSERT INTO llm_usage (ts, provider, model, label, input_tokens, output_tokens, cached_tokens, est) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (datetime.now(timezone.utc).isoformat(), rec.get("provider"), rec.get("model"), rec.get("label") or "",
+             rec.get("input", 0), rec.get("output", 0), rec.get("cached", 0), rec.get("est", 0)))
+        self.db.commit()
 

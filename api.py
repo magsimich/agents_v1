@@ -20,6 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import analytics
+import auth
 import config
 import skills
 from storage import Storage
@@ -168,6 +170,12 @@ class Api:
 
 
 def _skills_and_docs(self, db: Storage, method: str, path: str, query: dict, body: dict | None):
+    if path == "/api/analytics" and method == "GET":
+        try:
+            days = int((query.get("days") or ["30"])[0])
+        except ValueError:
+            return 400, {"error": "days: целое число дней"}
+        return 200, analytics.compute(db, days)
     if path == "/api/skills" and method == "GET":
         stats = db.skill_stats()
         return 200, {"skills": [skill_json(s, db, stats) for s in skills.load_all().values()],
@@ -226,17 +234,24 @@ def _skills_and_docs(self, db: Storage, method: str, path: str, query: dict, bod
 Api._skills_and_docs = _skills_and_docs
 
 
-def make_handler(api: Api):
+def make_handler(api: Api, authn: "auth.Auth | None" = None):
+    authn = authn or auth.Auth("")      # без пароля вход не требуется
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "income-agent-api"
 
-        def _send(self, code, obj):
+        def _send(self, code, obj, headers=()):
             data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
+            for k, v in headers:
+                self.send_header(k, v)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "default-src 'none'")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(data)
 
@@ -274,12 +289,43 @@ def make_handler(api: Api):
                     return self._send(400, {"error": "тело запроса не похоже на JSON"})
                 if not isinstance(body, dict):
                     return self._send(400, {"error": "ожидался объект JSON"})
+            if url.path.startswith("/api/auth/"):
+                return self._auth_route(method, url.path, body)
+            if authn.required and url.path.startswith("/api/") and url.path != "/api/health" \
+                    and not authn.is_authed(self.headers.get("Cookie")):
+                return self._send(401, {"error": "нужен вход", "login": True})
             try:
                 code, obj = api.route(method, url.path, parse_qs(url.query), body)
             except Exception:  # noqa: BLE001 - сайт получит 500, подробности в логе
                 log.exception("ошибка в %s %s", method, url.path)
                 code, obj = 500, {"error": "внутренняя ошибка"}
             self._send(code, obj)
+
+        def _auth_route(self, method, path, body):
+            secure = self.headers.get("X-Forwarded-Proto") == "https"
+            cookie = self.headers.get("Cookie")
+            who = re.sub(r"[^0-9a-fA-F:.]", "", (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0])[:45]
+            if method == "GET" and path == "/api/auth/status":
+                return self._send(200, {"required": authn.required, "authed": authn.is_authed(cookie)})
+            if method == "GET" and path == "/api/auth/check":          # для auth_request в nginx
+                ok = authn.is_authed(cookie)
+                return self._send(200 if ok else 401, {"ok": ok})
+            if method == "POST" and path == "/api/auth/login":
+                if not authn.required:
+                    return self._send(200, {"ok": True})
+                wait = authn.retry_after(who)
+                if wait:
+                    return self._send(429, {"error": f"слишком много попыток, подождите {wait} с"}, [("Retry-After", str(wait))])
+                given = (body or {}).get("password")
+                if isinstance(given, str) and len(given) <= 200 and authn.check_password(given):
+                    authn.record_success(who)
+                    return self._send(200, {"ok": True}, [("Set-Cookie", authn.set_cookie(authn.make_token(), secure))])
+                authn.record_failure(who)
+                log.warning("неудачная попытка входа с %s", who or "?")
+                return self._send(401, {"error": "неверный пароль"})
+            if method == "POST" and path == "/api/auth/logout":
+                return self._send(200, {"ok": True}, [("Set-Cookie", authn.clear_cookie(secure))])
+            return self._send(404, {"error": "не найдено"})
 
         def do_GET(self):
             self._handle("GET")
@@ -301,7 +347,15 @@ def main() -> int:
     port = int(os.getenv("API_PORT", "8000"))
     Storage(str(db_path)).close()                       # создаёт таблицы, если базы ещё нет
     skills.seed_builtin()                               # встроенные примеры скиллов
-    server = ThreadingHTTPServer((host, port), make_handler(Api(str(db_path))))
+    authn = auth.Auth(os.getenv("ACCESS_PASSWORD"), secret_path=db_path.parent / ".session_secret")
+    if host not in ("127.0.0.1", "::1", "localhost") and not authn.required:
+        log.error("API открыт для сети (API_HOST=%s), а ACCESS_PASSWORD не задан. Задайте пароль в .env: без него я не запускаюсь.", host)
+        return 2
+    if authn.required and len(authn.password) < 8:
+        log.error("ACCESS_PASSWORD короче 8 символов: придумайте пароль подлиннее (лучше 16 и больше).")
+        return 2
+    log.info("вход по паролю: %s", "включён" if authn.required else "выключен (доступ только с этого компьютера)")
+    server = ThreadingHTTPServer((host, port), make_handler(Api(str(db_path)), authn))
     log.info("слушаю http://%s:%d, база %s", host, port, db_path)
     try:
         server.serve_forever()

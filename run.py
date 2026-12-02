@@ -25,6 +25,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 import analyze
+import backup
 import collect
 import config
 import deep
@@ -75,6 +76,8 @@ class Runner:
         self.now = now or (lambda: datetime.now(timezone.utc))
         self.profile = profile            # текст profile.md или None (тогда этапы 2-3 выключены)
         self.tick_no = 0
+        self._beat_at = 0.0               # когда в последний раз писали сигнал «агент жив»
+        self._backup_retry_at = 0.0       # после сбоя копии повторяем не чаще раза в час
         self.attempts = {}  # id материала -> сколько раз не удалось (хранится, пока работает процесс)
 
     def tick(self) -> TickResult:
@@ -114,9 +117,32 @@ class Runner:
 
     # --- Агент 4: идеи, смахнутые влево на сайте -------------------------------------------------
 
+    def _beat(self):
+        """Сигнал «агент жив» (не чаще раза в 30 секунд): по нему сайт показывает, что агент работает, а Docker проверяет здоровье."""
+        if time.monotonic() - self._beat_at >= 30:
+            self._beat_at = time.monotonic()
+            self.storage.meta_set("heartbeat", self.now().isoformat())
+
+    def maybe_backup(self):
+        """Раз в BACKUP_EVERY_HOURS кладёт проверенную копию seen.db в BACKUP_DIR."""
+        if not config.BACKUP_EVERY_HOURS or time.monotonic() < self._backup_retry_at:
+            return
+        now = self.now()
+        last = self.storage.meta_get("last_backup")
+        if last and now - datetime.fromisoformat(last) < timedelta(hours=config.BACKUP_EVERY_HOURS):
+            return
+        try:
+            path = backup.backup_db(self.storage.path, now=now)
+        except Exception as exc:  # noqa: BLE001
+            self._backup_retry_at = time.monotonic() + 3600
+            log.error("резервная копия не удалась: %s", redact(f"{type(exc).__name__}: {exc}")[:200])
+            return
+        self.storage.meta_set("last_backup", now.isoformat())
+        log.info("Резервная копия базы: %s", path.name)
+
     def process_background(self):
-        """Фоновая работа между шагами: план запуска (агент 4) и скиллы пользователя. Сбой одного не мешает другому."""
-        for job in (self.process_swipes, self.process_skills):
+        """Фоновая работа между шагами: сигнал «жив», резервная копия, план запуска (агент 4) и скиллы. Сбой одного не мешает другому."""
+        for job in (self._beat, self.maybe_backup, self.process_swipes, self.process_skills):
             try:
                 job()
             except Exception as exc:  # noqa: BLE001
@@ -149,8 +175,9 @@ class Runner:
                     raise deep.DeepError("исходный материал не найден")
                 verdict = json.loads(row["verdict"]) if row["verdict"] else {}
                 report_data = json.loads(row["report"]) if row["report"] else None
-                plan, sources, queries = launch.research(
-                    self.session, item, row, verdict, report_data, self.profile, ask=self.ask)
+                with llm.labelled("agent4"):
+                    plan, sources, queries = launch.research(
+                        self.session, item, row, verdict, report_data, self.profile, ask=self.ask)
             except Exception as exc:  # noqa: BLE001 - DeepError и любые сбои поиска
                 msg = redact(f"{type(exc).__name__}: {exc}")
                 log.warning("Агент 4: не удалось: %s", msg[:200])
@@ -216,7 +243,8 @@ class Runner:
 
     def _stage1(self, pending, res):
         funnel = bool(self.profile)
-        analysis = analyze.analyze(pending, ask=self.ask, solo=funnel and config.FUNNEL_PREFER_SOLO)
+        with llm.labelled("agent1"):
+            analysis = analyze.analyze(pending, ask=self.ask, solo=funnel and config.FUNNEL_PREFER_SOLO)
         res.analysed, res.ideas = len(analysis.processed), len(analysis.ideas)
 
         # В воронке порог ниже: идеи всё равно пройдут оценку «подходит ли вам», а ложный отсев на первом шаге
@@ -276,7 +304,8 @@ class Runner:
         if not rows:
             return
         entries = [(row, self.storage.get_item(row["item_id"])) for row in rows]
-        result = fit.evaluate(entries, self.profile, ask=self.ask)
+        with llm.labelled("agent2"):
+            result = fit.evaluate(entries, self.profile, ask=self.ask)
         for (row, item) in entries:
             verdict = result.verdicts.get(row["id"])
             if verdict is None:
@@ -310,7 +339,8 @@ class Runner:
                 continue
             log.info("Агент 3: глубокий анализ идеи «%s» (подходит на %.0f%%)", row["niche"], 100 * (row["fit"] or 0))
             try:
-                report, sources, queries = deep.research(self.session, item, row, verdict, self.profile, ask=self.ask)
+                with llm.labelled("agent3"):
+                    report, sources, queries = deep.research(self.session, item, row, verdict, self.profile, ask=self.ask)
             except Exception as exc:  # noqa: BLE001 - DeepError и любые сбои поиска
                 log.warning("Агент 3: не удалось: %s", redact(f"{type(exc).__name__}: {exc}")[:200])
                 if self._idea_failed(row, "failed"):   # попытки кончились: отдаём хотя бы оценку агента 2
@@ -418,6 +448,7 @@ def main(argv=None):
     profile_text = userprofile.load()
     storage = Storage(str(db_path))
     storage.requeue_stale_deep()
+    llm.usage_sink = storage.add_usage          # учёт токенов по агентам для раздела «Аналитика»
     storage.requeue_stale_skill_runs()
     skills.seed_builtin()
     if args.reanalyze:

@@ -8,7 +8,8 @@ ENV PYTHONUNBUFFERED=1 \
     STATUS_OUT=/data/status.json \
     LOG_FILE= \
     SKILLS_DIR=/data/skills \
-    DOCS_DIR=/data/documents
+    DOCS_DIR=/data/documents \
+    BACKUP_DIR=/data/backups
 
 WORKDIR /app
 

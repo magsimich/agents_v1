@@ -1,10 +1,21 @@
 # Запуск:  docker compose up -d --build
-# Перед этим: скопируйте .env.example в .env и впишите свои данные (токен Telegram и т.д.).
+# Перед этим: скопируйте .env.example в .env и впишите свои данные (токен Telegram, ACCESS_PASSWORD и т.д.).
 name: income-agent
 
+# Общая «защита контейнера» для сервисов на Python: файловая система только для чтения (писать можно в /data и /tmp),
+# без особых привилегий Linux и без возможности их получить.
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs:
+    - /tmp
+    - /home/app:uid=1000,gid=1000
+
 services:
-  # Сам агент: сбор -> агенты 1-3 -> Telegram. Единственный контейнер, которому нужны секреты из .env.
+  # Сам агент: сбор -> агенты 1-4 -> Telegram -> скиллы. Единственный контейнер, которому нужны секреты из .env.
   agent:
+    <<: *hardening
     build: .
     image: income-agent:local
     restart: unless-stopped
@@ -14,10 +25,17 @@ services:
     volumes:
       - data:/data
     command: ["python", "run.py"]
+    healthcheck:                    # агент подаёт сигнал «жив» раз в полминуты; docker ps покажет, если он завис
+      test: ["CMD", "python", "healthcheck.py"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 180s
 
   # Раз в 3 секунды пишет /data/status.json из базы (только чтение) — по нему панель показывает «живую» картину.
   # Секретов не получает.
   exporter:
+    <<: *hardening
     build: .
     image: income-agent:local
     restart: unless-stopped
@@ -29,14 +47,16 @@ services:
     depends_on:
       - agent
 
-  # API для сайта: карточки идей и свайпы. Сам ничего не анализирует (план запуска делает agent), секретов не получает.
+  # API для сайта: карточки, скиллы, документы, аналитика, вход по паролю. Ничего не анализирует, секретов Telegram/Claude не получает.
   api:
+    <<: *hardening
     build: .
     image: income-agent:local
     restart: unless-stopped
     environment:
       TZ: ${TZ:-Europe/Moscow}
-      API_HOST: 0.0.0.0           # порт наружу не публикуется: к API ходит только nginx из контейнера dashboard
+      API_HOST: 0.0.0.0             # порт наружу не публикуется: к API ходит только nginx из контейнера dashboard
+      ACCESS_PASSWORD: "${ACCESS_PASSWORD:?Задайте ACCESS_PASSWORD в .env - пароль для входа на сайт, не короче 8 символов}"
     volumes:
       - data:/data
     command: ["python", "api.py"]
@@ -48,9 +68,14 @@ services:
     build: ./dashboard
     image: income-agent-dashboard:local
     restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp
     ports:
-      # только с этого компьютера: у панели нет пароля. Чтобы открыть в сети, поставьте DASHBOARD_BIND=0.0.0.0
-      - "${DASHBOARD_BIND:-127.0.0.1}:${DASHBOARD_PORT:-8080}:80"
+      # только с этого компьютера. Чтобы открыть в сети, поставьте DASHBOARD_BIND=0.0.0.0 (и поставьте перед сайтом HTTPS-прокси)
+      - "${DASHBOARD_BIND:-127.0.0.1}:${DASHBOARD_PORT:-8080}:8080"
     volumes:
       - data:/data:ro
     depends_on:

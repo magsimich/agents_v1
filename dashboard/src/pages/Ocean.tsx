@@ -10,6 +10,7 @@ import { HUE_COLOR } from '../components/ocean/sprites'
 import { groupOf } from '../lib/pipeline'
 import { getSummary } from '../lib/cardsApi'
 import { skillAction } from '../lib/skillsApi'
+import { useAuth } from '../lib/auth'
 import { ago, STATUS_LABEL } from '../lib/utils'
 import type { Agent } from '../types'
 
@@ -36,6 +37,7 @@ const HUB: { to: string; icon: typeof Bot; title: string; desc: string }[] = [
 export default function Ocean() {
   const { agents, tasks, events, live, settings, loading, links, positions, startAgent, stopAgent, setLinks, moveAgent, resetScene, updateSettings } = useStore()
   const nav = useNavigate()
+  const auth = useAuth()
   const wrap = useRef<HTMLDivElement>(null)
   const cvs = useRef<HTMLCanvasElement>(null)
   const eng = useRef<OceanEngine | null>(null)
@@ -290,6 +292,11 @@ export default function Ocean() {
             <span className="px-chip">в работе <b>{working}</b>/{agents.length}</span>
             <span className="px-chip"><span className="sm:hidden">в пути</span><span className="hidden sm:inline">пакетов в пути</span> <b>{stats.inFlight}</b></span>
             <span className="px-chip hidden sm:inline-flex">передано <b>{stats.total}</b></span>
+            {live?.ok && live.alive === false && (
+              <span className="px-chip !border-rose-300/70 !text-rose-100" role="alert">
+                <i className="h-1.5 w-1.5 bg-rose-400" />агент не отвечает{live.heartbeatAge != null ? ` ${Math.round(live.heartbeatAge / 60)} мин` : ''}
+              </span>
+            )}
           </div>
         </div>
         <div className="pointer-events-auto flex shrink-0 gap-2">
@@ -397,6 +404,11 @@ export default function Ocean() {
                   <Plus size={16} />Создать агента
                 </button>
               </nav>
+              {auth.required && (
+                <div className="border-t border-white/10 px-4 pt-3">
+                  <button onClick={auth.logout} className="w-full border border-white/20 bg-white/[.06] py-2 text-sm text-white/85 transition hover:bg-white/15">Выйти</button>
+                </div>
+              )}
               <div className="border-t border-white/10 p-4">
                 <label className="flex cursor-pointer items-center justify-between gap-3">
                   <span>

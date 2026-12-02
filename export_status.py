@@ -64,6 +64,8 @@ def build_status(db_path: str = DEFAULT_DB) -> dict:
             "SELECT value, COUNT(*) AS n FROM feedback WHERE id IN "
             "(SELECT MAX(id) FROM feedback GROUP BY idea_id) GROUP BY value")}
 
+        hb_age = _age(_one(db, "SELECT value FROM meta WHERE key = 'heartbeat'"))
+        agent_alive = hb_age is not None and hb_age < 900
         skills_out = []
         try:
             import skills as skills_mod
@@ -118,7 +120,7 @@ def build_status(db_path: str = DEFAULT_DB) -> dict:
               last_sent, counts.get("report_ready", 0), counts.get("reported", 0)),
     ]
     return {"version": 1, "generated_at": now, "live": True, "agents": agents, "counts": counts,
-            "skills": skills_out, "items_total": items_total, "feedback": fb, "recent": recent, "sources": sources}
+            "skills": skills_out, "agent_alive": agent_alive, "heartbeat_age_sec": hb_age, "items_total": items_total, "feedback": fb, "recent": recent, "sources": sources}
 
 
 def write_status(db_path: str = DEFAULT_DB, out_path: str = DEFAULT_OUT) -> dict:

@@ -6,6 +6,7 @@ import logging
 import os
 import threading
 import time
+from contextlib import contextmanager
 
 import config
 from util import redact
@@ -13,6 +14,33 @@ from util import redact
 log = logging.getLogger(__name__)
 
 MAX_RESPONSE_CHARS = 50_000
+
+# Учёт расходов: кто и сколько токенов потратил. usage_sink ставит run.py (запись в базу), метку агента - labelled().
+usage_sink = None
+_label = ""
+
+
+@contextmanager
+def labelled(name: str):
+    """Все запросы внутри блока записываются на этого агента: with llm.labelled("agent2"): ..."""
+    global _label
+    prev, _label = _label, name
+    try:
+        yield
+    finally:
+        _label = prev
+
+
+def _emit_usage(provider: str, model: str, tokens_in: int, tokens_out: int, cached: int = 0, est: bool = False) -> None:
+    """Передаёт запись об использовании получателю. Учёт никогда не должен ронять запрос."""
+    sink = usage_sink
+    if sink is None:
+        return
+    try:
+        sink({"provider": provider, "model": model or "", "label": _label, "input": int(tokens_in), "output": int(tokens_out),
+              "cached": int(cached), "est": 1 if est else 0})
+    except Exception:  # noqa: BLE001
+        pass
 
 
 class LLMError(Exception):
@@ -113,8 +141,9 @@ def _log_usage(r) -> None:
         cached = getattr(u, "cache_read_input_tokens", 0) or 0
         created = getattr(u, "cache_creation_input_tokens", 0) or 0
         total_in = (getattr(u, "input_tokens", 0) or 0) + cached + created
-        log.info("Claude: вход %d токенов (из кэша %d), выход %d",
-                 total_in, cached, getattr(u, "output_tokens", 0) or 0)
+        out = getattr(u, "output_tokens", 0) or 0
+        log.info("Claude: вход %d токенов (из кэша %d), выход %d", total_in, cached, out)
+        _emit_usage("anthropic", getattr(r, "model", "") or "", total_in, out, cached)
     except Exception:  # noqa: BLE001 - учёт токенов не должен ронять запрос
         pass
 
@@ -128,6 +157,8 @@ def _ask_g4f_once(system: str, user: str) -> str:
     if not isinstance(text, str) or not text.strip():
         raise ValueError("пустой ответ")
     log.info("g4f ответил через %s", getattr(r, "provider", None) or "неизвестного провайдера")
+    # g4f не сообщает токены: считаем приблизительно (~4 символа на токен) и помечаем запись как оценку
+    _emit_usage("g4f", str(getattr(r, "provider", "") or ""), (len(system) + len(user)) // 4, len(text) // 4, est=True)
     return text
 
 

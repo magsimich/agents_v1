@@ -1,0 +1,8 @@
+#!/bin/sh
+# Перед каждым коммитом ищем секреты в том, что собираются закоммитить. Включено командой:
+#   git config core.hooksPath .githooks
+if command -v python >/dev/null 2>&1; then PY=python; else PY=python3; fi
+if ! $PY secret_scan.py --staged; then
+  echo "Коммит остановлен: найден секрет или запрещённый файл (см. выше)." >&2
+  exit 1
+fi

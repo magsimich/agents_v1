@@ -144,7 +144,7 @@ function applyLive(prev: AppState, raw: any): AppState {
   const gen = Date.parse(raw.generated_at)
   if (Number.isFinite(gen) && now - gen > 60_000) return dropSkillAgents({ ...prev, live: null, agents: prev.agents.map(a => (a.live ? { ...a, live: false } : a)) })
   const live: LiveStatus = {
-    ok: true, at: now, counts: raw.counts ?? {}, feedback: raw.feedback ?? {}, itemsTotal: raw.items_total ?? 0,
+    ok: true, at: now, alive: raw.agent_alive, heartbeatAge: raw.heartbeat_age_sec ?? null, counts: raw.counts ?? {}, feedback: raw.feedback ?? {}, itemsTotal: raw.items_total ?? 0,
     recent: raw.recent ?? [], sources: raw.sources ?? [],
   }
   const key2id: Record<string, string> = {}

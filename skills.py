@@ -482,7 +482,8 @@ def process_runs(session, storage, ask=None, limit: int = 1) -> int:
             continue
         log.info("Скилл %s: запуск (%s)", skill.name, row["trigger"])
         try:
-            res = run_skill(session, skill, storage, row["id"], row["input"] or "", ask=ask)
+            with llm.labelled(f"skill:{skill.name}"):
+                res = run_skill(session, skill, storage, row["id"], row["input"] or "", ask=ask)
         except Exception as exc:  # noqa: BLE001 - SkillError и любые сбои
             msg = redact(f"{type(exc).__name__}: {exc}")[:300]
             log.warning("Скилл %s: не удалось: %s", skill.name, msg)
