@@ -1,5 +1,5 @@
 # Образ агента: тот же образ запускает и сам цикл (run.py), и выгрузку статуса для панели (export_status.py).
-FROM python:3.14-slim
+FROM python:3.15-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
