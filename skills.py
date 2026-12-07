@@ -227,8 +227,23 @@ def host_allowed(host: str, patterns) -> bool:
 # --- Действия (то, что умеет делать скилл) --------------------------------------------------------
 
 
+_NOISE_KEYS = {"node_id", "gravatar_id", "avatar_url", "followers_url", "following_url", "gists_url", "starred_url",
+               "subscriptions_url", "organizations_url", "repos_url", "events_url", "received_events_url", "site_admin",
+               "user_view_type", "social_image", "cover_image", "flare_tag", "_highlightResult"}
+_KEEP_URL_KEYS = {"html_url", "canonical_url", "url", "link", "path"}
+
+
+def _noise(key: str, value) -> bool:
+    """Поля, которые только съедают место в ответе: API-ссылки на «соседние» запросы, пустые значения, служебные флаги."""
+    if value is None or value == "" or value == [] or value == {}:
+        return True
+    if key in _NOISE_KEYS:
+        return True
+    return key.endswith("_url") and key not in _KEEP_URL_KEYS and not isinstance(value, (int, float))
+
+
 def _compact(obj, budget: int) -> str:
-    """JSON ответа API в короткий вид: скаляры и короткие строки, без вложенных громад."""
+    """JSON ответа API в короткий вид: скаляры и короткие строки, без вложенных громад и служебного шума."""
     def shrink(v, depth=0):
         if isinstance(v, str):
             return v if len(v) <= 160 else v[:157] + "..."
@@ -237,7 +252,10 @@ def _compact(obj, budget: int) -> str:
         if isinstance(v, list):
             return [shrink(x, depth + 1) for x in v[:40]] if depth < 2 else f"[{len(v)} items]"
         if isinstance(v, dict):
-            return {k: shrink(x, depth + 1) for k, x in list(v.items())[:40]} if depth < 3 else "{...}"
+            if depth >= 3:
+                return "{...}"
+            items = [(k, x) for k, x in v.items() if not _noise(k, x)][:40]
+            return {k: shrink(x, depth + 1) for k, x in items}
         return str(v)[:80]
     text = json.dumps(shrink(obj), ensure_ascii=False, separators=(",", ":"))
     return text if len(text) <= budget else text[:budget] + "...[truncated]"
@@ -355,9 +373,14 @@ def build_system(skill: Skill) -> str:
             .replace("{body}", skill.body))
 
 
-def build_user(task: str, transcript: list, step: int, steps: int) -> str:
+def build_user(task: str, transcript: list, step: int, steps: int, now: datetime | None = None) -> str:
     e = analyze.esc
-    lines = ["<input>", e(task or "(no input: do what the skill instructions say)", 1500), "</input>"]
+    now = now or datetime.now(timezone.utc)
+    ago = now - timedelta(days=30)
+    # Нейронка не знает, какое сегодня число: даём дату и готовые unix-метки для адресов API (за последние 30 дней и т.п.)
+    lines = ["<time>", f"today_utc: {now:%Y-%m-%d}", f"now_unix: {int(now.timestamp())}",
+             f"date_30_days_ago: {ago:%Y-%m-%d}", f"unix_30_days_ago: {int(ago.timestamp())}", "</time>",
+             "<input>", e(task or "(no input: do what the skill instructions say)", 1500), "</input>"]
     if transcript:
         lines.append("<history>")
         for i, (act, result) in enumerate(transcript, start=1):
@@ -394,7 +417,7 @@ def run_skill(session, skill: Skill, storage, run_id: int, task: str = "", ask=N
         if time.monotonic() > deadline:
             raise SkillError("вышло время запуска")
         try:
-            reply = ask(system, build_user(task, transcript, step, skill.max_steps))
+            reply = ask(system, build_user(task, transcript, step, skill.max_steps, tools.now()))
         except llm.LLMError as exc:
             raise SkillError(f"нейронка не ответила: {exc}") from exc
         act = parse_action(reply)

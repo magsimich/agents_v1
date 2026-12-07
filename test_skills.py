@@ -458,3 +458,37 @@ def test_fake_ip_range_is_blocked_unless_explicitly_allowed(monkeypatch):
     monkeypatch.setattr(util.socket, "getaddrinfo", lambda host, port, **kw: [(2, 1, 6, "", ("10.0.0.5", port))])
     assert _REAL_IS_PUBLIC("https://intranet.example/x") is False
     assert _REAL_IS_PUBLIC("http://127.0.0.1:8000/") is False
+
+
+# --- last30days-lite и подготовка данных для нейронки -------------------------------------------------
+
+def test_builtin_last30days_lite_is_valid_and_read_only():
+    text = (skills.BASE_DIR / "skills_builtin" / "last30days-lite" / "SKILL.md").read_text(encoding="utf-8")
+    s = skills.parse_skill(text, "last30days-lite")
+    assert set(s.tools) == {"get_json", "save_document"} and s.enabled is False and s.trigger == "manual"
+    assert s.hosts == ("hn.algolia.com", "api.github.com", "api.stackexchange.com", "dev.to", "gamma-api.polymarket.com")
+    assert "*" not in s.hosts                                   # только перечисленные сайты
+
+
+def test_prompt_contains_today_and_30_day_marks():
+    now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    prompt = skills.build_user("ai agents", [], 1, 5, now)
+    assert "today_utc: 2026-12-07" in prompt and "date_30_days_ago: 2026-11-07" in prompt
+    assert f"unix_30_days_ago: {int((now - timedelta(days=30)).timestamp())}" in prompt
+    assert prompt.index("<time>") < prompt.index("<input>")
+
+
+def test_compaction_drops_noise_but_keeps_useful_fields():
+    repo = {"full_name": "a/b", "html_url": "https://github.com/a/b", "stargazers_count": 90, "description": "d", "node_id": "X",
+            "forks_url": "https://api.github.com/repos/a/b/forks", "homepage": None, "topics": [], "license": {},
+            "owner": {"login": "a", "avatar_url": "https://avatars/x", "followers_url": "https://api/f", "site_admin": False}}
+    out = skills._compact({"items": [repo]}, 5000)
+    assert "stargazers_count" in out and "html_url" in out and "full_name" in out and '"owner":"{...}"' in out    # вложенное сворачивается
+    for noisy in ("node_id", "forks_url", "followers_url", "avatar_url", "homepage", "topics"):
+        assert noisy not in out
+
+
+def test_compaction_keeps_zero_and_false_values():
+    out = skills._compact({"points": 0, "answered": False, "count": 0}, 500)
+    assert '"points":0' in out and '"answered":false' in out
+
