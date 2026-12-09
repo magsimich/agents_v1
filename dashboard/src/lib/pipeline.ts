@@ -36,3 +36,35 @@ export function groupOf(agents: Ref[], id: string, links?: LinkDef[] | null): st
   }
   return group.has(id) ? agents.filter(a => group.has(a.id)).map(a => a.id) : [id]
 }
+
+/** Связи между этапами воронки, которые на самом деле меняют работу агента (зеркало routes.py на сервере). */
+export const FUNNEL_ALLOWED: [string, string][] = [
+  ['collector', 'analyst'], ['analyst', 'fit'], ['analyst', 'researcher'], ['analyst', 'courier'],
+  ['fit', 'researcher'], ['fit', 'courier'], ['researcher', 'courier'],
+]
+export const isFunnelKey = (k?: string): k is string => !!k && PIPE_KEYS.includes(k)
+export const funnelAllowed = (a: string, b: string) => FUNNEL_ALLOWED.some(([x, y]) => x === a && y === b)
+
+/** Связи схемы между этапами воронки в ключах сервера (collector, analyst, ...). Остальные нити (скиллы, помощники) только рисуются. */
+export function funnelEdges(agents: Ref[], links: LinkDef[]): [string, string][] {
+  const key = new Map(agents.map(a => [a.id, a.real] as const))
+  const out: [string, string][] = []
+  for (const l of links) {
+    const a = key.get(l.from), b = key.get(l.to)
+    if (isFunnelKey(a) && isFunnelKey(b) && !out.some(([x, y]) => x === a && y === b)) out.push([a, b])
+  }
+  return out
+}
+
+/** Заменяет на сцене связи между этапами воронки на серверные, остальные нити не трогает. */
+export function mergeFunnel(agents: Ref[], links: LinkDef[], server: [string, string][]): LinkDef[] {
+  const key = new Map(agents.map(a => [a.id, a.real] as const))
+  const idOf = (k: string) => agents.find(a => a.real === k)?.id
+  const rest = links.filter(l => !(isFunnelKey(key.get(l.from)) && isFunnelKey(key.get(l.to))))
+  const fun: LinkDef[] = []
+  for (const [a, b] of server) { const f = idOf(a), t = idOf(b); if (f && t) fun.push({ from: f, to: t }) }
+  return [...fun, ...rest]
+}
+
+export const sameEdges = (a: [string, string][], b: [string, string][]) =>
+  a.length === b.length && a.every(([x, y]) => b.some(([p, q]) => p === x && q === y))

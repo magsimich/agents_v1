@@ -202,7 +202,7 @@ def build_deep_block(profile: str, idea_row, verdict: dict, sources) -> str:
     lines = ["<my_profile>", e(profile, 4000), "</my_profile>", "<idea>"]
     for tag, limit in (("niche", 80), ("method", 300), ("income", 100), ("takeaway", 300)):
         lines.append(f"<{tag}>{e(idea_row[tag], limit)}</{tag}>")
-    lines.append(f'<fit_verdict fit="{float(verdict.get("fit", 0)):.2f}">')
+    lines.append("<fit_verdict skipped=\"true\">" if verdict.get("bypassed") else f'<fit_verdict fit="{float(verdict.get("fit", 0)):.2f}">')
     for tag in ("skills", "money", "time", "local", "why"):
         lines.append(f"<{tag}>{e(verdict.get(tag, ''), 300)}</{tag}>")
     if verdict.get("payout"):

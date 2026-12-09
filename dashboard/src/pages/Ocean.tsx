@@ -7,7 +7,8 @@ import {
 import { useStore } from '../store/store'
 import { computeLayout, linkPoints, OceanEngine, PORT_DY, type Mood, type SceneAgent } from '../components/ocean/engine'
 import { HUE_COLOR } from '../components/ocean/sprites'
-import { groupOf } from '../lib/pipeline'
+import { funnelAllowed, funnelEdges, groupOf, isFunnelKey, mergeFunnel, sameEdges } from '../lib/pipeline'
+import { getPipeline, resetPipeline, setPipeline } from '../lib/pipelineApi'
 import { getSummary } from '../lib/cardsApi'
 import { skillAction } from '../lib/skillsApi'
 import { useAuth } from '../lib/auth'
@@ -138,16 +139,42 @@ export default function Ocean() {
   useEffect(() => { if (!edit) { setDragBoth(null); setPick(null) } }, [edit])
   const nameOf = (id: string) => splitName(agents.find(a => a.id === id)?.name ?? '').title
 
+  const realOf = (id: string) => agents.find(a => a.id === id)?.real
+  const isFunnelLink = (from: string, to: string) => isFunnelKey(realOf(from)) && isFunnelKey(realOf(to))
+  /** Связь между этапами воронки меняет работу агента: отправляем схему на сервер, он применит её в следующем цикле. */
+  const pushFunnel = (next: { from: string; to: string }[], what: string) => {
+    setPipeline(funnelEdges(agents, next))
+      .then(() => setNote(`${what}. Агент применит схему в следующем цикле`))
+      .catch(e => setNote(`${what} только на сцене: агент не получил схему (${e?.message ?? 'нет связи'})`))
+  }
   const connect = (from: string, to: string) => {
     if (from === to) return
     if (layout.links.some(l => l.from === from && l.to === to)) { setNote('Такая связь уже есть'); return }
-    setLinks([...layout.links, { from, to }])
-    setNote(`Связь: ${nameOf(from)} → ${nameOf(to)}`)
+    if (isFunnelLink(from, to) && !funnelAllowed(realOf(from)!, realOf(to)!)) {
+      setNote('Так нельзя: в воронке данные идут только вперёд (Сборщик → Агент 1 → Агент 2 → Агент 3 → Курьер)')
+      return
+    }
+    const next = [...layout.links, { from, to }]
+    setLinks(next)
+    if (isFunnelLink(from, to)) pushFunnel(next, `Связь ${nameOf(from)} → ${nameOf(to)}`)
+    else setNote(`Связь: ${nameOf(from)} → ${nameOf(to)} (только на сцене)`)
   }
   const unlink = (from: string, to: string) => {
-    setLinks(layout.links.filter(l => !(l.from === from && l.to === to)))
-    setNote(`Связь удалена: ${nameOf(from)} → ${nameOf(to)}`)
+    const next = layout.links.filter(l => !(l.from === from && l.to === to))
+    setLinks(next)
+    if (isFunnelLink(from, to)) pushFunnel(next, `Связь удалена: ${nameOf(from)} → ${nameOf(to)}`)
+    else setNote(`Связь удалена: ${nameOf(from)} → ${nameOf(to)}`)
   }
+  /** При открытии сцены схема воронки берётся у агента: он главный, на сайте только показываем. */
+  const syncedOnce = useRef(false)
+  useEffect(() => {
+    if (syncedOnce.current || !agents.some(a => a.real === 'collector')) return
+    syncedOnce.current = true
+    getPipeline().then(p => {
+      const current = funnelEdges(agents, layout.links)
+      if (!sameEdges(current, p.links)) setLinks(mergeFunnel(agents, layout.links, p.links))
+    }).catch(() => { /* демо-режим или агент недоступен: остаётся локальная схема */ })
+  }, [agents.length]) // eslint-disable-line react-hooks/exhaustive-deps
   /** Какой агент под точкой экрана (по области нажатия вокруг спрайта). */
   const agentAt = (px: number, py: number, skip?: string) =>
     agents.find(a => {
@@ -322,10 +349,10 @@ export default function Ocean() {
         <div role="region" aria-label="Редактирование связей" className="px-box absolute bottom-4 left-1/2 z-20 flex w-[min(94vw,640px)] -translate-x-1/2 flex-col gap-2 p-3 sm:flex-row sm:items-center sm:gap-4">
           <p className="vt min-w-0 flex-1 text-[17px] leading-tight text-cyan-50">
             Потяните кружок над агентом к другому агенту: данные пойдут в эту сторону. Крестик на нити удаляет связь. Самих агентов можно переставлять (потяните за агента) и вне этого режима.
-            <span className="block text-white/50">Схема меняет картину и запуск «всей цепочки». Порядок этапов в run.py от неё не зависит.</span>
+            <span className="block text-white/50">Связи между Сборщиком, Агентами 1-3 и Курьером управляют настоящей воронкой (агент применит их в следующем цикле): без связи этап не работает, идея может идти в обход агента 2 или сразу к Курьеру. Нити к скиллам и помощникам только рисуются.</span>
           </p>
           <div className="flex shrink-0 gap-2">
-            <button onClick={() => { resetScene(); setNote('Расстановка и связи сброшены') }} disabled={!links && !positions}
+            <button onClick={() => { resetScene(); resetPipeline().then(() => setNote('Расстановка и связи сброшены, воронка снова стандартная')).catch(() => setNote('Сброшено на сцене; агент не получил сброс')) }} disabled={!links && !positions}
               className="flex items-center gap-1.5 border border-white/20 bg-white/[.06] px-3 py-2 text-[13px] text-white transition hover:bg-white/15 disabled:opacity-35">
               <RotateCcw size={13} />Сбросить
             </button>

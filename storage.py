@@ -113,14 +113,16 @@ class Storage:
     # --- Идеи и этапы 2-3 (подходит ли мне, глубокий анализ) -----------------------------------
     _IDEA_FIELDS = {"status", "fit", "verdict", "report", "attempts", "plan"}
 
-    def add_idea(self, item_id: str, idea: dict) -> bool:
-        """Сохраняет идею этапа 1. Повторно ту же (по материалу) не добавляет."""
+    def add_idea(self, item_id: str, idea: dict, status: str = "new", verdict: str | None = None) -> bool:
+        """Сохраняет идею этапа 1. Повторно ту же (по материалу) не добавляет.
+
+        status/verdict нужны схеме связей: если агента 2 в схеме нет, идея сразу встаёт в очередь на глубокий анализ."""
         now = datetime.now(timezone.utc).isoformat()
         cur = self.db.execute(
             "INSERT OR IGNORE INTO ideas (item_id, niche, method, income, credibility, takeaway, "
-            "status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'new', ?, ?)",
+            "status, verdict, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (item_id, idea["niche"], idea["method"], idea["income"], idea["credibility"],
-             idea["takeaway"], now, now),
+             idea["takeaway"], status, verdict, now, now),
         )
         self.db.commit()
         return bool(cur.rowcount)

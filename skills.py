@@ -377,9 +377,11 @@ def build_user(task: str, transcript: list, step: int, steps: int, now: datetime
     e = analyze.esc
     now = now or datetime.now(timezone.utc)
     ago = now - timedelta(days=30)
+    week = now - timedelta(days=7)
     # Нейронка не знает, какое сегодня число: даём дату и готовые unix-метки для адресов API (за последние 30 дней и т.п.)
     lines = ["<time>", f"today_utc: {now:%Y-%m-%d}", f"now_unix: {int(now.timestamp())}",
-             f"date_30_days_ago: {ago:%Y-%m-%d}", f"unix_30_days_ago: {int(ago.timestamp())}", "</time>",
+             f"date_30_days_ago: {ago:%Y-%m-%d}", f"unix_30_days_ago: {int(ago.timestamp())}",
+             f"date_7_days_ago: {week:%Y-%m-%d}", "</time>",
              "<input>", e(task or "(no input: do what the skill instructions say)", 1500), "</input>"]
     if transcript:
         lines.append("<history>")

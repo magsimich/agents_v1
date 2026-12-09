@@ -61,6 +61,16 @@ class Verdict(BaseModel):
         return self.fit
 
 
+def bypass_verdict() -> dict:
+    """Вердикт-заглушка: агента 2 в схеме связей нет, идея идёт в глубокий анализ без оценки «подходит ли вам».
+
+    Поле bypassed говорит остальному коду не показывать выдуманные проценты и не выдавать пропуск за оценку."""
+    note = "не оценивалось: агент 2 отключён в схеме связей"
+    return {"idea": 1, "fit": 0.0, "decision": "deep", "skills": note, "money": note, "time": note, "local": note,
+            "why": "Оценка «подходит ли вам» пропущена: агент 2 отключён в схеме связей", "payout": "", "adapted": "",
+            "adapted_fit": None, "bypassed": True}
+
+
 @dataclass
 class FitResult:
     verdicts: dict = field(default_factory=dict)   # id идеи в базе -> Verdict

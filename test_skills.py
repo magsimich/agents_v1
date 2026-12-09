@@ -492,3 +492,45 @@ def test_compaction_keeps_zero_and_false_values():
     out = skills._compact({"points": 0, "answered": False, "count": 0}, 500)
     assert '"points":0' in out and '"answered":false' in out
 
+
+# --- встроенные скиллы: единые требования безопасности -----------------------------------------------------
+
+BUILTIN = ("polymarket", "last30days-lite", "idea-check", "github-radar", "pain-radar")
+
+
+def _builtin(name):
+    return skills.parse_skill((skills.BASE_DIR / "skills_builtin" / name / "SKILL.md").read_text(encoding="utf-8"), name)
+
+
+@pytest.mark.parametrize("name", BUILTIN)
+def test_every_builtin_skill_is_safe(name):
+    s = _builtin(name)
+    assert s.enabled is False                                        # включает только пользователь
+    assert set(s.tools) <= {"get_json", "save_document"}             # без fetch_url: только известные API и документы
+    assert s.hosts and "*" not in s.hosts and all("." in h for h in s.hosts)
+    assert "не совет" in s.body                                      # каждый отчёт честно говорит, что это не рекомендация
+    assert 1 <= s.max_steps <= 15
+    import re
+    # каждый адрес в тексте идёт на разрешённый сайт (ссылка на обсуждение HN - лишь подпись в документе, её не открывают)
+    for host in re.findall(r"https?://([a-z0-9.-]+)/", s.body.replace("https://news.ycombinator.com/item?id=", "")):
+        assert skills.host_allowed(host, s.hosts), (name, host)
+
+
+def test_new_skills_have_the_expected_roles():
+    check, radar, pains = _builtin("idea-check"), _builtin("github-radar"), _builtin("pain-radar")
+    assert check.trigger == "manual" and radar.trigger == pains.trigger == "interval"
+    assert radar.every_minutes == pains.every_minutes == 1440
+    assert radar.hosts == ("api.github.com",) and set(pains.hosts) == {"api.stackexchange.com", "hn.algolia.com"}
+    assert "<input>" in check.body or "поле задачи" in check.body          # идея приходит из поля задачи
+
+
+def test_all_builtin_skills_seed_and_load(tmp_path, monkeypatch):
+    monkeypatch.setattr(skills.config, "SKILLS_DIR", str(tmp_path / "skills"))
+    assert skills.seed_builtin() == len(BUILTIN)
+    assert set(skills.load_all()) == set(BUILTIN)
+
+
+def test_prompt_has_the_week_mark_for_radar_skills():
+    now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    assert "date_7_days_ago: 2026-11-30" in skills.build_user("", [], 1, 5, now)
+    assert "<date_7_days_ago>" in _builtin("github-radar").body

@@ -35,6 +35,7 @@ import launch
 import llm
 import notify
 import reports
+import routes
 import skills
 import tgapi
 import userprofile
@@ -76,12 +77,15 @@ class Runner:
         self.now = now or (lambda: datetime.now(timezone.utc))
         self.profile = profile            # текст profile.md или None (тогда этапы 2-3 выключены)
         self.tick_no = 0
+        self.routes = routes.Routes()      # схема связей между этапами; обновляется в начале каждого цикла
+        self._routes_seen = None
         self._beat_at = 0.0               # когда в последний раз писали сигнал «агент жив»
         self._backup_retry_at = 0.0       # после сбоя копии повторяем не чаще раза в час
         self.attempts = {}  # id материала -> сколько раз не удалось (хранится, пока работает процесс)
 
     def tick(self) -> TickResult:
         res = TickResult()
+        self._load_routes()
         self.process_background()          # идеи, смахнутые влево, и скиллы не ждут конца сбора и анализа
         # Hacker News - в каждом цикле, медленные источники (dev.to, RSS/Reddit) - реже
         use_rss = self.tick_no % config.RSS_EVERY_N_TICKS == 0
@@ -96,14 +100,20 @@ class Runner:
             log.error("сбор не удался: %s", redact(f"{type(exc).__name__}: {exc}")[:200])
 
         pending = self.storage.unsent(config.ANALYZE_MAX_PER_TICK)
-        if pending:
+        if not self.routes.has("collector", "analyst"):
+            log.info("Собрано %d, новых %d. Агент 1 отключён в схеме связей: материалы копятся.", res.collected, res.new)
+        elif pending:
             self._stage1(pending, res)
         else:
             log.info("Собрано %d, новых %d. Анализировать нечего.", res.collected, res.new)
 
         if self.profile:
-            # очередь идей обрабатывается и тогда, когда новых материалов нет
-            for stage in (self._stage2, self._stage3, self._digest):
+            # очередь идей обрабатывается и тогда, когда новых материалов нет; этапы без входящей связи пропускаются
+            r = self.routes
+            enabled = [(self._stage2, r.has("analyst", "fit")),
+                       (self._stage3, r.has("fit", "researcher") or r.has("analyst", "researcher")),
+                       (self._digest, r.has("analyst", "fit"))]
+            for stage in (st for st, on in enabled if on):
                 try:
                     stage(res)
                 except Exception as exc:  # noqa: BLE001
@@ -114,6 +124,18 @@ class Runner:
             log.error("приём ответов из Telegram не удался: %s", type(exc).__name__)
         self.process_background()
         return res
+
+    def _load_routes(self):
+        """Схема связей из базы (её меняют на сайте). Сбой чтения не должен останавливать воронку: остаётся прежняя схема."""
+        try:
+            self.routes = routes.load(self.storage)
+        except Exception as exc:  # noqa: BLE001
+            log.error("схема связей не прочитана, остаётся прежняя: %s", type(exc).__name__)
+            return
+        desc = self.routes.describe()
+        if desc != self._routes_seen:
+            self._routes_seen = desc
+            log.info("Схема связей%s: %s", " (изменена на сайте)" if self.routes.custom else " (стандартная)", desc)
 
     # --- Агент 4: идеи, смахнутые влево на сайте -------------------------------------------------
 
@@ -256,10 +278,29 @@ class Runner:
         )
         send_failed = set()
         if self.profile:
-            # Идеи не рассылаем: они идут агенту 2 (подходит ли вам), наружу уйдёт только итог
+            # Куда идёт результат агента 1, решает схема связей. Обычно - агенту 2 (подходит ли вам), наружу уйдёт только итог.
+            r = self.routes
+            to_fit, to_deep, to_courier = r.has("analyst", "fit"), r.has("analyst", "researcher"), r.has("analyst", "courier")
+            direct = []
             for item, idea in strong:
-                if self.storage.add_idea(item.id, idea.model_dump(exclude={"post"})):
+                data = idea.model_dump(exclude={"post"})
+                if to_fit:
+                    status, verdict = "new", None
+                elif to_deep:        # агента 2 в схеме нет: сразу в глубокий анализ, без оценки «подходит ли вам»
+                    status, verdict = "fit_ok", json.dumps(fit.bypass_verdict(), ensure_ascii=False)
+                else:                # дальше идти некому: идея хранится и ждёт, пока появится связь
+                    status, verdict = "new", None
+                if self.storage.add_idea(item.id, data, status=status, verdict=verdict):
                     res.queued += 1
+                if to_courier:
+                    direct.append((item, idea))
+            for n, (item, idea) in enumerate(direct[: config.MAX_MESSAGES_PER_TICK]):   # связь «агент 1 -> курьер»
+                if n:
+                    self.sleep(1)
+                if self.send(notify.format_idea(item, idea)):
+                    res.sent += 1
+                else:
+                    send_failed.add(item.id)
         else:
             for n, (item, idea) in enumerate(strong[: config.MAX_MESSAGES_PER_TICK]):
                 if n:
@@ -319,6 +360,9 @@ class Runner:
             )
             if go_deep:
                 res.fit_ok += 1
+                if self.routes.has("fit", "courier") and item is not None:     # связь «агент 2 -> курьер»: оценка уходит в Telegram
+                    self._send(reports.format_fit_only(item, row, verdict.model_dump(), note="Подходит вам"),
+                               buttons=feedback.skipped_buttons(row["id"]))
             elif config.NOTIFY_SKIPPED and item is not None:
                 self._send(reports.format_fit_only(item, row, verdict.model_dump(), note="Не подходит вам, анализ не нужен"),
                            buttons=feedback.skipped_buttons(row["id"]))
@@ -331,7 +375,7 @@ class Runner:
         for row in self.storage.ideas_with_status("report_ready", 3):
             self._deliver(row, res)
 
-        for row in self.storage.ideas_with_status("fit_ok", config.DEEP_MAX_PER_TICK, best_first=True):
+        for row in self._deep_queue():
             item = self.storage.get_item(row["item_id"])
             verdict = json.loads(row["verdict"])
             if item is None:
@@ -351,16 +395,25 @@ class Runner:
             row = next(r for r in self.storage.ideas_with_status("report_ready", 20) if r["id"] == row["id"])
             self._deliver(row, res)
 
+    def _deep_queue(self):
+        """Идеи в очередь агента 3. Берём только те, у кого есть входящая связь: от агента 2 (оценены) или от агента 1 (оценка пропущена)."""
+        want_fit, want_direct = self.routes.has("fit", "researcher"), self.routes.has("analyst", "researcher")
+        rows = self.storage.ideas_with_status("fit_ok", max(config.DEEP_MAX_PER_TICK * 10, 50), best_first=True)
+        picked = [r for r in rows if (want_direct if '"bypassed"' in (r["verdict"] or "") else want_fit)]
+        return picked[: config.DEEP_MAX_PER_TICK]
+
     def _deliver(self, row, res):
         item = self.storage.get_item(row["item_id"])
         if item is None:
             self.storage.update_idea(row["id"], status="failed")
             return
-        text = reports.format_report(item, row, json.loads(row["verdict"]), json.loads(row["report"]))
-        if self._send(text, buttons=feedback.report_buttons(row["id"])):
+        to_telegram = self.routes.has("researcher", "courier")
+        text = reports.format_report(item, row, json.loads(row["verdict"]), json.loads(row["report"])) if to_telegram else ""
+        if not to_telegram or self._send(text, buttons=feedback.report_buttons(row["id"])):
             self.storage.update_idea(row["id"], status="reported")
             res.reports += 1
-            log.info("Агент 3: отчёт по идее «%s» отправлен", row["niche"])
+            log.info("Агент 3: отчёт по идее «%s» %s", row["niche"],
+                     "отправлен" if to_telegram else "готов (связь с курьером отключена: в Telegram не отправлен, он есть на сайте)")
             try:
                 skills.enqueue_after_report(self.storage, skills.load_all(), item, row)
             except Exception as exc:  # noqa: BLE001 - скиллы не должны ломать доставку отчётов

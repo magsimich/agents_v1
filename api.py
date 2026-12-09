@@ -10,6 +10,8 @@
     GET  /api/cards?stack=inbox|deep|archive
     GET  /api/cards/<id>
     POST /api/cards/<id>/action            {"action": "deep" | "archive" | "restore" | "retry"}
+    GET  /api/pipeline                     схема связей между этапами воронки (см. routes.py)
+    POST /api/pipeline                     {"links": [["collector", "analyst"], ...]} или {"reset": true}
 """
 import json
 import logging
@@ -23,6 +25,7 @@ from urllib.parse import parse_qs, urlsplit
 import analytics
 import auth
 import config
+import routes
 import skills
 from storage import Storage
 
@@ -164,6 +167,16 @@ class Api:
                     except LookupError as exc:
                         return 409, {"error": str(exc)}
                     return 200, {"id": idea_id, "state": state}
+            if path == "/api/pipeline":
+                if method == "GET":
+                    return 200, routes.load(db).to_json()
+                if method == "POST":
+                    if (body or {}).get("reset") is True:
+                        return 200, routes.reset(db).to_json()
+                    try:
+                        return 200, routes.save(db, (body or {}).get("links")).to_json()
+                    except ValueError as exc:
+                        return 400, {"error": str(exc)}
             return self._skills_and_docs(db, method, path, query, body)
         finally:
             db.close()

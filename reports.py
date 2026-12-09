@@ -16,8 +16,10 @@ DISCLAIMER = ("Это не финансовый совет. Кейсы взят�
 
 def _fit_line(verdict: dict, idea) -> str:
     """Оценка «подходит ли вам»: у идеи как есть и, если нашлась, у облегчённой версии под вас."""
-    fit = float(verdict.get("fit", 0))
     cred = float(idea["credibility"])
+    if verdict.get("bypassed"):
+        return f"Оценка «подходит ли вам» пропущена (агент 2 отключён в схеме) · достоверность идеи {cred:.0%}"
+    fit = float(verdict.get("fit", 0))
     if has_adaptation(verdict.get("adapted")) and verdict.get("adapted_fit") is not None:
         return (f"Подходит вам: идея как есть {fit:.0%}, облегчённая версия {float(verdict['adapted_fit']):.0%} "
                 f"· достоверность идеи {cred:.0%}")
